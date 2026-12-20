@@ -14,11 +14,11 @@
 ;
 ; Build & test (from the forth/ directory):
 ;   ./run.sh     assemble + run in the emulator (window)
-;   ./test.sh    headless CI build: -D TESTBOOT=1, runs the 45-test
+;   ./test.sh    headless CI build: -D TESTBOOT=1, runs the 46-test
 ;                boot self-test (debug port -> stderr)
 ;   ./make_hw.sh real-hardware image (FORTHBOOT.neo)
 ; TESTBOOT selects the boot path: =1 (CI) assembles in and runs the
-; 45-test boot self-test; =0 (production: run.sh, make_hw.sh) assembles
+; 46-test boot self-test; =0 (production: run.sh, make_hw.sh) assembles
 ; the self-test -- code, helpers, messages and data -- OUT entirely and
 ; boots straight to logo + banner + REPL. 64tass has no "is-defined"
 ; test, so TESTBOOT must always be passed with -D (a bare
@@ -208,8 +208,29 @@ FN_FILE_OPEN  = $04                         ; 3,4 open channel
 FN_FILE_CLOSE = $05                         ; 3,5 close channel
 FN_FILE_READ  = $08                         ; 3,8 read from channel
 FN_FILE_WRITE = $09                         ; 3,9 write to channel
+FN_FILE_SIZE  = $0A                         ; 3,10 file size (u32 -> params 1-4)
 
 FCHAN         = $01                         ; channel used by SAVE/LOAD
+
+; INCLUDE state: the whole text file is read into $C000-$FBFF --
+; free RAM above the data stack ($BFF0, grows down) and below the
+; kernel ($FC00). The line walker needs a 16-bit pointer in ZP (for
+; (ptr),Y reads): $00A0-$00FF is free. INEND/INCFLAG live on page 3,
+; free above $0311 (the T33 stashes end there).
+INCRED  = $C000                       ; INCLUDE buffer: whole text file
+INCCAP = $3C00                       ; buffer capacity ($C000-$FBFF)
+INCPTL  = $00A0                       ; line walker: source pointer (ZP)
+INCPTH  = $00A1
+INCSVL  = $00A2                       ; saved caller thread pointer: the
+INCSVH  = $00A3                       ; inner EXEC_LINE runs reset IPL/IPH
+                                      ; to the trampoline, so a threaded
+                                      ; word that runs lines must restore
+                                      ; them before its final jmp NEXT
+EDSVL   = $00A4                       ; EDIT: same save pair for W_EDIT
+EDSVH   = $00A5
+INCFLAG = $0312                       ; re-entrance guard: 1 while including
+INENDL  = $0313                       ; buffer region end (16-bit address)
+INENDH  = $0314
 
 ; File scratch (free RAM $0600-$07FF, between the TIB and the code).
 ; Save image header: [DP:2][LAST:2] then the runtime dictionary.
@@ -329,7 +350,7 @@ entry:
 .endif
         jsr     FORTH_INIT
 .if TESTBOOT
-        ; CI build (-D TESTBOOT=1): run the 45-test boot self-test.
+        ; CI build (-D TESTBOOT=1): run the 46-test boot self-test.
         ; On PASS, st_pp_done wipes the console, draws the logo band
         ; and prints the banner; a FAIL halts at boot_fail.
         lda     #'2'
@@ -890,8 +911,8 @@ pdec_ploop:
 ; BANNER: startup message on the video console, printed by STARTUP_VIDEO
 ; right after the logo and the cursor park:
 ;   NEO6502 FORTH  (65C02 DTC + MULTITASKING)
-;   [45/45 TESTS OK -- ]N BYTES FREE -- TYPE WORDS
-;   (the "45/45 TESTS OK -- " prefix appears only in the CI build,
+;   [46/46 TESTS OK -- ]N BYTES FREE -- TYPE WORDS
+;   (the "46/46 TESTS OK -- " prefix appears only in the CI build,
 ;   -D TESTBOOT=1; the blank line lets the > prompt start neatly)
 ; N = EDTXTBASE - DP: the runtime dictionary's growth room below the
 ; $8000 editor text store (LOAD enforces the same bound).
@@ -908,7 +929,7 @@ bn_c1:
         jsr     WriteCharacter
         ldx     #0
 .if TESTBOOT
-bn_l2:                            ; "45/45 TESTS OK -- " prefix (CI only)
+bn_l2:                            ; "46/46 TESTS OK -- " prefix (CI only)
         lda     BNR2_MSG,X
         beq     bn_num
         jsr     WriteCharacter
@@ -946,7 +967,7 @@ BNR1_MSG:
         .byte 0
 .if TESTBOOT
 BNR2_MSG:
-        .text "45/45 TESTS OK -- "
+        .text "46/46 TESTS OK -- "
         .byte 0
 .endif
 BNR3_MSG:
@@ -3082,6 +3103,200 @@ load_bail:
         jmp     NEXT
 
 ;***************************************************************
+; W_INCLUDE ( -- ): parse a filename, read the whole text file into
+; the INCLUDE buffer (INCRED) and interpret every line, like ED_RUN
+; does for the editor store. Lines are split on CR or LF; a line
+; longer than the TIB (255 chars) is reported (?E) and skipped
+; without running, so a truncated line can never leave STATE
+; dangling; the file must fit INCCAP bytes or nothing is
+; interpreted. INCLUDE cannot nest -- the line walker and the TIB
+; do not stack -- so a nested INCLUDE is refused. Any failure
+; (open, size, read, nest) reports "?F" on the console; a failed
+; file leaves the dictionary as it was. EXEC_LINE shares the TIB,
+; so words left after INCLUDE on the same line are dropped (the
+; buffer holds the file's last line when INCLUDE returns). The
+; caller's thread pointer is saved around the inner runs and
+; restored for the final NEXT, so INCLUDE works both from a
+; console line and inside a colon definition.
+;***************************************************************
+W_INCLUDE:
+        lda     IPL                       ; save the caller's thread
+        sta     INCSVL                    ; pointer: the inner EXEC_LINE
+        lda     IPH                       ; runs reset IPL/IPH to the
+        sta     INCSVH                    ; trampoline (see INCSVL)
+        jsr     WORD                      ; filename -> NAMBUF
+        lda     NAMBUF
+        bne     incl_go
+        jmp     NEXT                      ; no name: nothing to do
+inc_t1: jmp     incl_fail                ; trampolines: the far error
+inc_t2: jmp     incl_nofile              ; targets are out of bne range
+inc_t3: jmp     incl_refuse              ; from the checks below
+incl_go:
+        lda     INCFLAG
+        bne     inc_t3                   ; nested: refuse, keep the guard
+        lda     #1
+        sta     INCFLAG
+        lda     #0                        ; mode 0: read-only
+        sta     FMODE
+        jsr     F_OPEN
+        lda     FERR
+        bne     inc_t2                   ; open failed: ?F
+        ; fn 10: file size (u32) -> API_PARAMS+1..+4
+        lda     #FCHAN
+        sta     API_PARAMS+0
+        lda     #FN_FILE_SIZE
+        jsr     FIO_TRIGGER
+        lda     API_ERROR
+        bne     inc_t1
+        ; the size must fit INCCAP ($3C00): reject u32 > $3C00
+        lda     API_PARAMS+3
+        ora     API_PARAMS+4
+        bne     inc_t1                   ; size >= $10000
+        lda     API_PARAMS+2
+        cmp     #>INCCAP
+        bcc     incl_read                 ; hi < $3C: fits
+        bne     inc_t1                   ; hi > $3C: too big
+        lda     API_PARAMS+1
+        bne     inc_t1                   ; hi == $3C, lo != 0: too big
+incl_read:
+        ; read the whole file into INCRED (size <= $3C00 fits the
+        ; int16 request); the kernel writes the byte count back to
+        ; API_PARAMS+3/4 (short reads included)
+        lda     API_PARAMS+1
+        sta     API_PARAMS+3
+        lda     API_PARAMS+2
+        sta     API_PARAMS+4
+        lda     #<INCRED
+        sta     API_PARAMS+1
+        lda     #>INCRED
+        sta     API_PARAMS+2
+        lda     #FCHAN
+        sta     API_PARAMS+0
+        lda     #FN_FILE_READ
+        jsr     FIO_TRIGGER
+        lda     API_ERROR
+        bne     inc_t1
+        ; region = INCRED .. INCRED + count; start the line walker
+        clc
+        lda     #<INCRED
+        adc     API_PARAMS+3
+        sta     INENDL
+        lda     #>INCRED
+        adc     API_PARAMS+4
+        sta     INENDH
+        lda     #<INCRED
+        sta     INCPTL
+        lda     #>INCRED
+        sta     INCPTH
+        lda     #0
+        sta     STATE                     ; never start in compile mode
+incl_line:
+        stz     TIBLEN                    ; new line: length 0
+        ldy     #0
+incl_sloop:
+        ; walker vs region end (16-bit compare)
+        lda     INCPTH
+        cmp     INENDH
+        bcc     incl_sget
+        bne     incl_flush                ; walker past end: done
+        lda     INCPTL
+        cmp     INENDL
+        bcs     incl_flush                ; walker at end: done
+incl_sget:
+        lda     (INCPTL),Y               ; char (Y = 0)
+        cmp     #$0D
+        beq     incl_term                 ; CR ends the line
+        cmp     #$0A
+        beq     incl_term                 ; LF ends the line
+        ; append to the TIB (cap: 255 chars). The length check
+        ; clobbers A, so reload the char (Y is still 0) for the
+        ; store -- storing A directly would store the length.
+        lda     TIBLEN
+        cmp     #255
+        bcs     incl_long                 ; over-long line: skip it
+        tax
+        lda     (INCPTL),Y
+        sta     TIBBASE+1,X
+        inx
+        stx     TIBLEN
+        ; advance the walker
+        inc     INCPTL
+        bne     incl_sloop
+        inc     INCPTH
+        jmp     incl_sloop
+incl_term:
+        ; CR/LF found: step past it and run the line
+        inc     INCPTL
+        bne     incl_exec
+        inc     INCPTH
+incl_exec:
+        lda     TIBLEN
+        beq     incl_line                 ; empty line: nothing to run
+        sta     TIBBASE                   ; TIB[0] = length
+        lda     #1
+        sta     INOFF                     ; no prompt: parse from char 1
+        jsr     EXEC_LINE
+        jmp     incl_line
+incl_long:
+        ; line > 255 chars: report ?E and skip the rest of it --
+        ; the partial line never runs, so STATE stays consistent
+        ldy     #0
+        lda     #'?'
+        jsr     WriteCharacter
+        lda     #'E'
+        jsr     DEBUG_EMIT
+incl_lskip:
+        lda     INCPTH
+        cmp     INENDH
+        bcc     incl_lget
+        bne     incl_line                 ; walker past end: done
+        lda     INCPTL
+        cmp     INENDL
+        bcs     incl_line                 ; walker at end: done
+incl_lget:
+        lda     (INCPTL),Y
+        cmp     #$0D
+        beq     incl_line                 ; CR: over-long line finished
+        cmp     #$0A
+        beq     incl_line                 ; LF: over-long line finished
+        inc     INCPTL
+        bne     incl_lskip
+        inc     INCPTH
+        jmp     incl_lskip
+incl_flush:
+        ; end of region: run the last line if it has no terminator
+        lda     TIBLEN
+        beq     incl_done
+        sta     TIBBASE
+        lda     #1
+        sta     INOFF
+        jsr     EXEC_LINE
+incl_done:
+        jsr     F_CLOSE
+        stz     INCFLAG
+        lda     INCSVL                    ; restore the caller's thread
+        sta     IPL                       ; pointer: the last inner
+        lda     INCSVH                    ; EXEC_LINE left IPL past the
+        sta     IPH                       ; trampoline, so the final
+        jmp     NEXT                      ; NEXT must resume the caller
+incl_fail:
+        jsr     F_CLOSE                   ; channel was open: close it
+incl_nofile:
+        lda     #'?'
+        jsr     WriteCharacter            ; console: ?F marker
+        lda     #'F'
+        jsr     WriteCharacter
+        stz     INCFLAG
+        jmp     NEXT
+incl_refuse:
+        lda     #'?'
+        jsr     WriteCharacter            ; nested INCLUDE: ?F marker
+        lda     #'F'
+        jsr     WriteCharacter
+        jmp     NEXT                      ; keep INCFLAG: the outer
+                                          ; include is still running
+
+;***************************************************************
 ; Screen editor (API group 13) -- the word EDIT.
 ;
 ; EDIT opens the kernel's multi-line editor over a source buffer
@@ -3094,6 +3309,10 @@ load_bail:
 
 ; W_EDIT ( -- ): run the editor over a fresh buffer, then run it.
 W_EDIT:
+        lda     IPL                       ; save the caller's thread
+        sta     EDSVL                     ; pointer: ED_RUN's EXEC_LINE
+        lda     IPH                       ; runs reset IPL/IPH to the
+        sta     EDSVH                     ; trampoline (see INCSVL)
         lda     #1                        ; one empty line to start
         sta     EDLCNT
         lda     #0                        ; EDLCNT is 16-bit: high byte = 0
@@ -3125,6 +3344,10 @@ ed_loop:
         jmp     ed_loop
 ed_exit:
         jsr     ED_RUN                    ; interpret the collected lines
+        lda     EDSVL                     ; restore the caller's thread
+        sta     IPL                       ; pointer (ED_RUN's EXEC_LINE
+        lda     EDSVH                     ; runs reset it; see INCSVL)
+        sta     IPH
         jmp     NEXT
 
 ; ED_TRIGGER: A = function number; API_PARAMS already set. Sends it
@@ -6033,6 +6256,43 @@ st_t45fail:
         jsr     st_fail
 st_t45done:
 
+        ; --- T46: INCLUDE interprets a text file. Write a fixture
+        ; defining two words -- line 1 CR-terminated, line 2
+        ; LF-terminated, so both separators are exercised -- INCLUDE
+        ; it, then run both words: INCTEST must push 42 and INCTEST2
+        ; (which calls INCTEST) must push 50. The sentinel 77 under
+        ; TOS is the negative control: with INCLUDE broken, FIND
+        ; fails, ?E prints and the sentinel stays on TOS. ---
+        lda     #46
+        sta     CURTEST
+        jsr     st_t46_wr                  ; write the fixture file
+        bne     st_t46nf
+        lda     #77
+        jsr     st_pushv                  ; sentinel: stays on TOS on fail
+        STLINE  TS_incl                   ; INCLUDE FORTHINC
+        STLINE  TS_run1                   ; INCTEST -> 42
+        lda     TOSL
+        cmp     #42
+        bne     st_t46nf
+        lda     TOSH
+        bne     st_t46nf
+        XCALL   W_DROP                    ; drop the 42
+        STLINE  TS_run2                   ; INCTEST2 -> 50
+        lda     TOSL
+        cmp     #50
+        bne     st_t46nf
+        lda     TOSH
+        bne     st_t46nf
+        XCALL   W_DROP                    ; drop the 50
+        lda     TOSL
+        cmp     #77                       ; sentinel must have survived
+        bne     st_t46nf
+        XCALL   W_DROP                    ; drop the sentinel
+        bra     st_t46done
+st_t46nf:
+        jsr     st_fail
+st_t46done:
+
         ; --- report ---
         lda     TESTFAIL
         bne     st_rf            ; failures: tramp below (short branch)
@@ -6369,6 +6629,44 @@ st_t19_bad:
         lda     #1
         rts
 
+; st_t46_wr: write the T46 fixture -- TS_inctlen bytes of TS_inctext
+; to the file FORTHINC (create/truncate). Returns 0 = ok, 1 = fail.
+st_t46_wr:
+        lda     #<TS_incn
+        sta     SCRPTL
+        lda     #>TS_incn
+        sta     SCRPTH
+        jsr     COPYNAM                   ; NAMBUF <- "FORTHINC"
+        lda     #3                        ; create / truncate
+        sta     FMODE
+        jsr     F_OPEN
+        lda     FERR
+        bne     st_t46wf
+        lda     #FCHAN
+        sta     API_PARAMS+0
+        lda     #<TS_inctext
+        sta     API_PARAMS+1
+        lda     #>TS_inctext
+        sta     API_PARAMS+2
+        lda     #<TS_inctlen
+        sta     API_PARAMS+3
+        lda     #>TS_inctlen
+        sta     API_PARAMS+4
+        lda     #FN_FILE_WRITE
+        jsr     FIO_TRIGGER
+        lda     API_ERROR
+        bne     st_t46wc
+        jsr     F_CLOSE
+        lda     #0
+        rts
+st_t46wf:
+        lda     #1
+        rts
+st_t46wc:
+        jsr     F_CLOSE
+        lda     #1
+        rts
+
 st_pushv:
         sta     SVL
         lda     #0
@@ -6403,10 +6701,10 @@ TS_words_exp:
             .text " SPR-SET SPR-RESET ELLIPSE RECT LINE PLOT"
             .text " COLOR CLS MS PAUSE ADD_TASK CREATE_TASK I"
             .text " R> >R VARIABLE ALLOT HERE ' MS? WORDS EDIT"
-            .text " LOAD SAVE LOOP DO UNTIL BEGIN THEN ELSE IF"
-            .text " ; : BASE! DEC HEX U. . TYPE KEY SPACE CR"
-            .text " EMIT C! C@ ! @ NIP OVER SWAP DROP DUP U<"
-            .text " = * NEGATE - +"
+            .text " INCLUDE LOAD SAVE LOOP DO UNTIL BEGIN THEN"
+            .text " ELSE IF ; : BASE! DEC HEX U. . TYPE KEY"
+            .text " SPACE CR EMIT C! C@ ! @ NIP OVER SWAP DROP"
+            .text " DUP U< = * NEGATE - +"
             .byte 0
 ; T18: 70-char word ("0123456789" x 7). With the R1 fix WORD must
 ; cap the NAMBUF count at 63 and never touch zero page above $9F.
@@ -6575,6 +6873,27 @@ TS_t43bg:   .text ": BG43 BEGIN BG_CNT @ 1 + DUP BG_CNT SWAP ! 10 MS BG_CNT @ 3 
             .byte 0
 TS_t43spawn: .text "' BG43 5 SPAWN"
             .byte 0
+
+; T46: INCLUDE fixture -- file name (NUL-terminated; COPYNAM
+; upper-cases it, and the INCLUDE line's WORD does the same, so both
+; sides agree), the two run lines, and the file body: two
+; definitions, line 1 CR-terminated and line 2 LF-terminated (both
+; separators must work).
+TS_incn:
+            .text "forthinc"
+            .byte 0
+TS_incl:    .text "INCLUDE FORTHINC"
+            .byte 0
+TS_run1:    .text "INCTEST"
+            .byte 0
+TS_run2:    .text "INCTEST2"
+            .byte 0
+TS_inctext:
+            .text ": INCTEST 42 ;"
+            .byte $0D
+            .text ": INCTEST2 INCTEST 8 + ;"
+            .byte $0A
+TS_inctlen = *-TS_inctext
 
 ; editor self-test (T12) line contents, copied into EDLINEBUF
 TS_edAB:    .text "AB"
@@ -6815,7 +7134,8 @@ H_DO:      DEFW H_UNTIL,       2|$40,    W_DO_C,    "DO"
 H_LOOP:    DEFW H_DO,          4|$40,    W_LOOP_C,  "LOOP"
 H_SAVE:    DEFW H_LOOP,        4,        W_SAVE,    "SAVE"
 H_LOAD:    DEFW H_SAVE,        4,        W_LOAD,    "LOAD"
-H_EDIT:    DEFW H_LOAD,        4,        W_EDIT,    "EDIT"
+H_INCLUDE: DEFW H_LOAD,        7,        W_INCLUDE, "INCLUDE"
+H_EDIT:    DEFW H_INCLUDE,     4,        W_EDIT,    "EDIT"
 H_WORDS:   DEFW H_EDIT,        5,        W_WORDS,   "WORDS"
 H_MSQ:     DEFW H_WORDS,       3,        W_MSQ,     "MS?"
 H_TICK:    DEFW H_MSQ,         1,        W_TICK,    "'"

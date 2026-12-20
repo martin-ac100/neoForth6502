@@ -24,14 +24,14 @@ drawn across the top (`DRAW_LOGO`, a table-driven renderer over the static
     N BYTES FREE -- TYPE WORDS
 
 (N = `$8000 - HERE`, the dictionary's growth room below the editor text
-store — 24,071 bytes at boot), followed by a blank line so the `> ` prompt
+store — 23,698 bytes at boot), followed by a blank line so the `> ` prompt
 starts neatly underneath, and it drops into the interactive loop.
 
-The 45-test boot self-test is CI-only: `test.sh` assembles with
+The 46-test boot self-test is CI-only: `test.sh` assembles with
 `-D TESTBOOT=1` and runs it at boot (reported on the debug port, i.e. the
 emulator's stderr — `FORTH SELF-TEST: PASS`); on PASS the dictionary
 (`DP`/`LAST`) and the scheduler (`FIRST_TASK`/`CUR_TASK`) are reset to boot
-state, and the banner's second line gains a `45/45 TESTS OK -- ` prefix.
+state, and the banner's second line gains a `46/46 TESTS OK -- ` prefix.
 On FAIL the console shows `FORTH SELF-TEST: FAIL` instead and the machine
 halts (the debug-port report is the only place the failing test numbers
 appear). The production build omits the self-test entirely — the test code
@@ -43,7 +43,7 @@ is still in the source, just not run.
 |---|---|---|---|
 | `+` `-` `*` `NEGATE` | `=` `U<` | `DUP` `DROP` `SWAP` `OVER` `NIP` | `@` `!` `C@` `C!` |
 | `EMIT` `CR` `SPACE` `KEY` `KEY?` `TYPE` | `.` `U.` | `HEX` `DEC` `BASE!` | `:` `;` |
-| `IF` `ELSE` `THEN` | `BEGIN` `UNTIL` | `DO` `LOOP` `I` | `SAVE` `LOAD` `EDIT` |
+| `IF` `ELSE` `THEN` | `BEGIN` `UNTIL` | `DO` `LOOP` `I` | `SAVE` `LOAD` `INCLUDE` `EDIT` |
 | `'` | `HERE` `ALLOT` | `VARIABLE` | `>R` `R>` |
 | `MS?` | `WORDS` | | |
 | `PAUSE` | `MS` | `CREATE_TASK` | `ADD_TASK` |
@@ -58,6 +58,12 @@ is still in the source, just not run.
   bodies (see *Build details*).
 - `SAVE` writes the dictionary to `FORTHTMP` in the storage dir (header
   `[DP][LAST]` + dictionary bytes); `LOAD` reads it back and re-links.
+- `INCLUDE name` reads a whole text file (up to 15,360 bytes) from the
+  storage dir and interprets it line by line — CR- or LF-terminated lines,
+  so files from any editor work. Over-long lines (>255 chars) are reported
+  (`?E`) and skipped; open/size/read/nest failures report `?F`. INCLUDE
+  cannot nest and shares the TIB with the caller: words left after
+  `INCLUDE` on the same console line are dropped.
 - `EDIT` opens the system screen editor (API group 13) on a fresh buffer with
   one empty line; type Forth source into it and **press ESC to exit — the
   edited lines are then interpreted** (multi-line `: ... ;` definitions work
@@ -125,7 +131,7 @@ Example session:
 > HEX FF .
 255
 > WORDS
- WORDS EDIT LOAD SAVE LOOP DO UNTIL ... NEGATE - +
+ WORDS EDIT INCLUDE LOAD SAVE LOOP DO UNTIL ... NEGATE - +
 > EDIT
 ```
 
@@ -229,13 +235,14 @@ FLAG 0 ! ' TICK 5 SPAWN DROP   \ create, set priority 5, add, run
 
 | Region | Use |
 |---|---|
-| `$0800`– | code, then the dictionary (grows up from `DICT_END`, just past the last static header — 24,071 B of room up to `$8000`) |
+| `$0800`– | code, then the dictionary (grows up from `DICT_END`, just past the last static header — 23,698 B of room up to `$8000`) |
 | `$0400` | editor line scratch (`EDLINEBUF`) |
 | `$0500` | text input buffer (`TIB`) |
 | `$0200` | Forth return stack (grows up) |
 | `$8000` | editor text store (grows up; keep clear of the dictionary) |
 | `$A000` | `WBSDAT` — WORDS_BUILD self-test list (test build only) |
 | `$BFF0`↓ | data stack (grows down) |
+| `$C000` | `INCRED` — INCLUDE text-file buffer (whole file; up to `$FBFF`, below the kernel) |
 | `$0100`– | hardware stack (6502) — this page is reserved exclusively for the stack; no Forth variables live here |
 
 Zero page: TOS mirrored at `$00`–`$01`, DSP `$02`–`$03`, SV `$04`–`$05`,
@@ -250,13 +257,16 @@ write pointer/length `WBPT`/`WBCNT` `$12`–`$15` and T43's `T43A`/`T43B`
 editor deref pointers at
 `$50`/`$52`/`$54` (must be zero page for `(zp),Y`), and the word-parse
 buffer `NAMBUF` at `$60`–`$9F` (63-char names; `WORD` caps the length so it
-can never overrun into the next region).
+can never overrun into the next region); the INCLUDE line walker
+`INCPTL`/`INCPTH` at `$A0`–`$A1` and the saved thread pointers
+`INCSVL`/`INCSVH`/`EDSVL`/`EDSVH` at `$A2`–`$A5`.
 
-Page 3 (`$0300`–`$0311`) holds the dictionary/engine absolutes — `LAST`,
+Page 3 (`$0300`–`$0314`) holds the dictionary/engine absolutes — `LAST`,
 `DP`, FIND results (`FCD`/`FCTY`/`FNDOK`), `NUMOK`, TIB bookkeeping,
 `ERRFLG`, `TESTFAIL` — plus the T33 semaphore-test stashes `T33A`/`T33B`
-(`$030E`–`$0311`) — deliberately off page 1 so the 6502 hardware stack
-($0100–, SP growing down) has the page to itself.
+(`$030E`–`$0311`) and the INCLUDE nest guard / buffer-region end
+`INCFLAG`/`INEND` (`$0312`–`$0314`) — deliberately off page 1 so the 6502
+hardware stack ($0100–, SP growing down) has the page to itself.
 
 ## Build details
 
@@ -305,7 +315,7 @@ threaded code — no interpreted dispatch loop, no tagged triples:
   region the runtime dictionary grows up through. It is *not* at the spec's
   `$0700`: historically `WORDS`' `WRDBUF` at `$0640` grew into that region
   (that buffer is gone — `WORDS` streams now — but `MAIN_TCB` stays put).
-- `test.sh` assembles with `-D TESTBOOT=1` (the 45-test boot self-test),
+- `test.sh` assembles with `-D TESTBOOT=1` (the 46-test boot self-test),
   runs with `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy` and a
   timeout; exit 124 (still running at timeout) + the PASS banner means success.
   `run.sh`/`make_hw.sh` build with `-D TESTBOOT=0` and skip the self-test.

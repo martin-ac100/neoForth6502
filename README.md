@@ -8,7 +8,7 @@ Neo6502 kernel exclusively through its documented API ports (`$FF00`–`$FF04`).
 
 Everything lives in a single source file — `forth/forth.asm` (~6,400 lines):
 dictionary, compiler, interpreter, screen-editor integration, file I/O,
-graphics/sprite/sound primitives, cooperative multitasking, and a 45-test
+graphics/sprite/sound primitives, cooperative multitasking, and a 46-test
 headless boot self-test (CI build only — see *Self-test*).
 
 ## Repository layout
@@ -33,7 +33,7 @@ cd forth
 ./make_hw.sh  # real hardware: wrap the image for the Neo6502/Neo6502PC
 ```
 
-`test.sh` assembles with `-D TESTBOOT=1` (the 45-test boot self-test is
+`test.sh` assembles with `-D TESTBOOT=1` (the 46-test boot self-test is
 compiled in and run) and symbols (`--labels forth.lbl --vice-labels
 --map forth.map`), boots the image cold at `$0800` with dummy SDL drivers and
 a fresh temporary storage directory, and requires exit code 124 (the machine
@@ -117,11 +117,11 @@ followed by a blank line, so the `> ` prompt starts neatly underneath
 (N is the dictionary's growth room below the `$8000` editor text store —
 24,071 bytes at boot). The production build (`run.sh`/`make_hw.sh`,
 `-D TESTBOOT=0`) goes straight from init to this: no self-test at boot.
-The 45-test self-test runs only in the CI build (`test.sh`,
+The 46-test self-test runs only in the CI build (`test.sh`,
 `-D TESTBOOT=1`); there its report (including the `PASS` banner) goes only
 to the kernel debug port — the serial line on hardware, stderr in the
 emulator — never to the video console, and the banner's second line gains
-a `45/45 TESTS OK -- ` prefix. In the test build, if the self-test fails,
+a `46/46 TESTS OK -- ` prefix. In the test build, if the self-test fails,
 the console shows `FORTH SELF-TEST: FAIL` instead of the logo and the
 machine halts, so a missing logo is itself the failure signal. (The
 emulator also prints its own file/editor traces — `FIS*`/`ED:` lines — to
@@ -137,7 +137,7 @@ entry ($0800):  sei / cld / SP = $FF
            →  TESTBOOT?      CI build (-D TESTBOOT=1) only — the
            │                 production build (-D TESTBOOT=0) skips
            │                 straight to the video startup:
-           │                 SELF_TEST — 45 tests, results on the
+           │                 SELF_TEST — 46 tests, results on the
            │                 debug port; on PASS DP/LAST and
            │                 FIRST_TASK/CUR_TASK are reset to boot
            │                 state so the REPL starts clean; on FAIL:
@@ -148,7 +148,7 @@ entry ($0800):  sei / cld / SP = $FF
                        bytecode table), then the banner:
                        "NEO6502 FORTH ..." / "N BYTES FREE -- TYPE
                        WORDS" (N = $8000 - HERE; the TESTBOOT build
-                       prefixes "45/45 TESTS OK -- ")
+                       prefixes "46/46 TESTS OK -- ")
                        → main_loop (PROMPT / READ_LINE / EXEC_LINE)
 ```
 
@@ -311,6 +311,13 @@ self-test covers the handshake and the store operations directly.
   reads it back and re-links. Both use channel I/O (open/store-or-load/read/
   write/close); `run.sh`/`test.sh` point the emulator at a `path:` storage
   directory for this.
+- `INCLUDE name` reads a whole text file of word definitions (up to 15,360
+  bytes, into the `$C000` buffer) and interprets it line by line — lines are
+  split on CR or LF, so both editor and plain-Unix files work. A line longer
+  than the TIB (255 chars) is reported (`?E`) and skipped without running;
+  any failure (open/size/read/nest) reports `?F`. INCLUDE cannot nest (the
+  walker and the TIB do not stack) and shares the TIB with the caller, so
+  words left after `INCLUDE` on the same console line are dropped.
 - Console input via `KEY?` (kernel group 2 fn 1, `KBDGetKey`: ASCII code or
   `0` when the queue is empty) polled by the cooperative `KEY`/`READ_LINE`
   colon definitions; output via `WriteCharacter`; `MS?` reads the kernel
@@ -324,7 +331,7 @@ self-test covers the handshake and the store operations directly.
 
 ## Self-test
 
-The 45 tests run at boot **only in the CI build** (`test.sh`,
+The 46 tests run at boot **only in the CI build** (`test.sh`,
 `-D TESTBOOT=1`); the production build (`run.sh`/`make_hw.sh`,
 `-D TESTBOOT=0`) skips them and boots straight to the REPL. In the test
 build they run headlessly and report on the debug port
@@ -350,7 +357,11 @@ T45 closes with the startup graphics: `DRAW_LOGO` runs its whole
 `LOGO_DATA` table to completion (`API_ERROR == 0` after every dispatch —
 the kernel clears it on entry and the group-5 draw entries never set it)
 with the sentinel 77 still on the data stack, proving the table-driven
-logo interpreter survives a real dispatch sequence.
+logo interpreter survives a real dispatch sequence. T46 round-trips
+`INCLUDE`: it writes a two-line fixture (one CR-terminated, one
+LF-terminated), includes it, and runs both defined words — the sentinel
+77 under TOS is the negative control, so a broken include shows up as a
+failed compare rather than a silent pass.
 
 Hard-won lessons are encoded in the test suite itself:
 
