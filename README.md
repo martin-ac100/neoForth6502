@@ -18,6 +18,8 @@ headless boot self-test.
 | `forth/forth.asm` | the whole system (64tass source, 65C02) |
 | `forth/run.sh` | assemble + run graphically in the emulator |
 | `forth/test.sh` | headless end-to-end self-test (the CI gate) |
+| `forth/make_hw.sh` | real-hardware build: assemble + wrap into the NEO Load container (`FORTHBOOT.neo`) |
+| `forth/mkneo.py` | NEO Load container wrapper (raw image → runnable `.neo`, execute address) |
 | `forth/README.md` | word reference, usage examples, detailed memory map |
 | `forth_cooperative_multitasking_specification.md` | design specification the multitasking subsystem implements (reference document) |
 | `Neo6502_User_Handbook-1.pdf`, `6502_data.pdf` | reference material |
@@ -28,6 +30,7 @@ headless boot self-test.
 cd forth
 ./run.sh      # assemble with 64tass, run in the emulator (opens a window)
 ./test.sh     # headless test: boot self-test must print PASS
+./make_hw.sh  # real hardware: wrap the image for the Neo6502/Neo6502PC
 ```
 
 `test.sh` assembles with symbols (`--labels forth.lbl --vice-labels
@@ -46,6 +49,57 @@ timeout 8 env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
 All self-test output goes to the **debug port** (kernel system function 10),
 which the emulator mirrors to stderr — the video console is invisible in
 headless runs.
+
+## Running on real hardware (Neo6502 / Neo6502PC)
+
+The same system runs on the real machine — the Neo6502 board or the
+portable **Neo6502PC** (LCD, built-in USB hub, 4× UEXT). The hardware is a
+W65C02 plus an RP2040 running the Morpheus firmware, which emulates RAM,
+video and USB and provides the kernel at `$FC00`–`$FEFF`; the Forth talks to
+it through the same `$FF00`–`$FF04` API ports the emulator exposes, so no
+code changes are needed. The image loads at `$0800` and runs standalone
+until power-off — the kernel and the API ports above it are untouched.
+
+The machine boots into NeoBASIC, though, and its loader only autoruns files
+in the **NEO Load** container format (magic `03 "NEO"`, execute address,
+then blocks of load-address/size/comment/data). `forth/make_hw.sh` builds
+that container for you:
+
+```
+cd forth
+./make_hw.sh                # assemble + wrap → FORTHBOOT.neo, then verify
+./make_hw.sh /media/you/USBKEY   # ...and copy it to a mounted FAT32 stick
+```
+
+It assembles the raw image exactly like `run.sh`, wraps it with `mkneo.py`
+(execute address `$0800`), and — since the emulator parses `.neo` containers
+itself — boots the *container* headlessly and requires the same `PASS` banner
+as `test.sh` (skip the check with `SKIP_HW_VERIFY=1`).
+
+Then on the machine:
+
+- **Manual load** — copy `FORTHBOOT.neo` to the storage root (FAT32 USB key
+  or SD card), power on, and at the NeoBASIC prompt type
+  `load "FORTHBOOT.NEO"`. The kernel loads the block to `$0800` and jumps to
+  the execute address; the self-test runs and you get the `>` prompt. This
+  is the same path CP/M-65 and the other `.neo` software in the wiki use.
+- **Boot straight into Forth** — copy `FORTHBOOT.neo` to the storage root
+  as **`autostart.bas`**. The autostart loader dispatches on file *content*
+  (the `03 "NEO"` magic), not the extension, so the wrapped image is loaded
+  and autorun at power-on with no BASIC involved. Hold **A** during power-on
+  to skip autostart and land in BASIC.
+- **Dev back door** — the UEXT connector exposes a 3.3 V TTL serial line
+  (460 kbps, GND/TXD/RXD on pins 2/3/4). The Morpheus tool `nxmit` injects
+  the *raw* image straight into CPU memory (`f:forth.neo@800`), then you
+  jump to it from the monitor (`mon`) — no container needed while iterating.
+
+Caveats: everything is RAM-resident and lost at power-off (autostart is how
+you make it feel permanent); Forth's own `SAVE`/`LOAD` words work against
+the stick through the kernel file API, same as the emulator's `path:`
+directory; FAT is case-insensitive on real hardware (unlike the Linux
+emulator build); the self-test's `PASS` banner goes to the debug port, so
+on hardware watch the serial/monitor output — the `>` prompt on screen is
+the visible success signal.
 
 ## Boot flow
 
@@ -299,6 +353,7 @@ Hard-won lessons are encoded in the test suite itself:
 ## Requirements
 
 - `64tass` (Turbo Assembler/Compiler for 6502/65C02)
+- `python3` (only for `make_hw.sh`/`mkneo.py`, the real-hardware image)
 - The `neo6502-firmware` emulator built (`make linux` in that directory)
 
 ## Word reference
