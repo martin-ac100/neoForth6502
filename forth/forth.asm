@@ -89,6 +89,10 @@ DP0L    = $010                         ; test-only DP stash: $10-$1F is free
 DP0H    = $011                         ; ever since NAMBUF moved to $060.
                                        ; Used by T27 because NUMBER/UDMOD
                                        ; clobbers SCR1-SCR4.
+WBPTL   = $012                         ; WORDS_BUILD: 16-bit write pointer
+WBPTH   = $013                         ; (destination WBSDAT)
+WBCNTL  = $014                         ; WORDS_BUILD: 16-bit length of the
+WBCNTH  = $015                         ; built " NAME1 NAME2 ..." list
 TIBPTR  = $30                         ; TIB address (usually $0500)
 INOFF   = $31                         ; parse offset within TIB
 CNT     = $32                         ; loop counter
@@ -134,8 +138,14 @@ RETBASE = $0200
 NAMBUFB = $0400
 TIBBASE = $0500
 DATASTK = $BFF0
-WRDLEN  = $0631                       ; WORDS_BUILD: length of built list
-WRDBUF  = $0640                       ; WORDS_BUILD: " NAME1 NAME2 ..." buffer
+WBSDAT  = EDTXTBASE                   ; WORDS_BUILD scratch: the built list
+                                      ; goes to $4000 (roomy, above the
+                                      ; runtime dictionary, and W_EDIT
+                                      ; re-initialises the store on entry,
+                                      ; so borrowing it is safe). The old
+                                      ; WRDBUF at $0640 had an 8-bit index
+                                      ; -- the list wrapped/truncated past
+                                      ; 255 bytes (WORDS regression, T39).
 
 ;---------------------------------------------------------------;
 ; TCB layout (Phase 4): 108-byte task control blocks              ;
@@ -934,25 +944,34 @@ find_nf:
 
 ;***************************************************************
 ; WORDS_BUILD -- build the string " NAME1 NAME2 ... NAMEn"
-; (newest first, one space before each name) into WRDBUF, store
-; its length at WRDLEN, and return that length in A. Walks the
+; (newest first, one space before each name) at WBSDAT ($4000
+; scratch), with the 16-bit length left at WBCNT. Walks the
 ; header link chain from LAST back to the first header (link ==
 ; 0). Header: [link:2][len:1][name][cfa:2]; len bits 0-5 = name
-; length. Clobbers A, X, Y, HPTRL/H, IDX, SCR1-3.
+; length. No length limit: the write pointer WBPT and the count
+; WBCNT are both 16-bit (the old 8-bit WRDBUF index wrapped at
+; 256 -- see T39). Clobbers A, X, Y, HPTRL/H, IDX, SCR1-3; no
+; kernel calls, so all state is plain RAM.
 ;***************************************************************
 WORDS_BUILD:
         lda     LASTL                   ; start at the most recent header
         sta     HPTRL
         lda     LASTH
         sta     HPTRH
-        ldx     #0                      ; X = WRDBUF write index
+        lda     #<WBSDAT
+        sta     WBPTL
+        lda     #>WBSDAT
+        sta     WBPTH
+        stz     WBCNTL
+        stz     WBCNTH
 wb_loop:
         lda     HPTRL
         ora     HPTRH
         beq     wb_done                 ; walked past the first header
+        ldy     #0
         lda     #' '                    ; separator before each name
-        sta     WRDBUF,X
-        inx
+        sta     (WBPTL),Y
+        jsr     wb_bump                 ; WBPT++, WBCNT++
         ldy     #2
         lda     (HPTRL),Y               ; len byte
         and     #$3F                    ; bits 0-5 = name length
@@ -968,8 +987,9 @@ wb_char:
         adc     #3
         tay                             ; Y = 3 + char index
         lda     (HPTRL),Y               ; name char
-        sta     WRDBUF,X
-        inx
+        ldy     #0
+        sta     (WBPTL),Y
+        jsr     wb_bump
         inc     IDX
         jmp     wb_char
 wb_next:
@@ -985,30 +1005,73 @@ wb_next:
         sta     HPTRH
         jmp     wb_loop
 wb_done:
-        txa                             ; A = total length built
-        sta     WRDLEN
+        rts                             ; WBCNT = total length built
+
+; wb_bump: WBPT += 1 and WBCNT += 1, both 16-bit. Clobbers nothing.
+wb_bump:
+        inc     WBPTL
+        bne     wb_b1
+        inc     WBPTH
+wb_b1:
+        inc     WBCNTL
+        bne     wb_b2
+        inc     WBCNTH
+wb_b2:
         rts
 
 ;***************************************************************
-; WORDS ( -- )  print every dictionary name, newest first.
-; Builds the list into WRDBUF (WORDS_BUILD), writes it to the
-; console, then CR. Does not touch the data stack.
+; WORDS ( -- )  print every dictionary name, newest first,
+; streaming straight to the console with WriteCharacter -- no
+; intermediate buffer, so there is no 255-byte limit (the old
+; WRDBUF path truncated/wrapped past 255). Ends with CR. Does
+; not touch the data stack.
+;
+; The kernel's WriteCharacter entry ($FC5B) is PHA/PLA-wrapped:
+; it preserves A, X, Y, the zero page and C/V, clobbering only
+; the Z/N flags (its WaitMessage does LDA $FF00). So the walk
+; state in HPTRL/H and SCR1 survives the calls, and the Z/N-
+; sensitive branches below re-establish flags with CMP/CPY/AND
+; after every call.
 ;***************************************************************
 W_WORDS:
-        jsr     WORDS_BUILD             ; WRDBUF = list, WRDLEN = length
-        lda     #<WRDBUF
-        sta     JSRPL
-        lda     #>WRDBUF
-        sta     JSRPH                   ; JSRPL/H = source buffer
-        ldy     #0
-wwp_loop:
-        cpy     WRDLEN
-        beq     wwp_done
-        lda     (JSRPL),Y
-        jsr     WriteCharacter
+        lda     LASTL                   ; start at the most recent header
+        sta     HPTRL
+        lda     LASTH
+        sta     HPTRH
+ww_loop:
+        lda     HPTRL
+        ora     HPTRH
+        beq     ww_done                 ; walked past the first header
+        lda     #' '                    ; separator before each name
+        jsr     WriteCharacter          ; (preserves A/X/Y/ZP; Z/N dead)
+        ldy     #2
+        lda     (HPTRL),Y               ; len byte
+        and     #$3F                    ; bits 0-5 = name length
+        beq     ww_next                 ; length 0: no name (Z from AND)
+        clc
+        adc     #3                      ; A = 3 + len = one past last char
+        sta     SCR1                    ; end offset (survives calls)
+        ldy     #3                      ; Y = first char offset
+ww_char:
+        cpy     SCR1
+        beq     ww_next                 ; name complete (Z from CPY)
+        lda     (HPTRL),Y               ; name char -> A
+        jsr     WriteCharacter          ; A preserved by the kernel (PHA/PLA)
+        iny                             ; Y preserved; Z/N dead again
+        jmp     ww_char
+ww_next:
+        ldy     #0                      ; HPTR = link (first 2 bytes)
+        lda     (HPTRL),Y
+        sta     SCR2
         iny
-        jmp     wwp_loop
-wwp_done:
+        lda     (HPTRL),Y
+        sta     SCR3
+        lda     SCR2
+        sta     HPTRL
+        lda     SCR3
+        sta     HPTRH
+        jmp     ww_loop
+ww_done:
         jmp     W_CR                    ; trailing newline (tail call)
 
 ;***************************************************************
@@ -3957,39 +4020,105 @@ st_t16done:
         sta     LASTL
         lda     #>LAST_WORD
         sta     LASTH
-        jsr     WORDS_BUILD             ; WRDBUF = list, WRDLEN = length
+        jsr     WORDS_BUILD             ; WBSDAT = list, WBCNT = length
         lda     #'['
         jsr     DEBUG_EMIT
-        ldy     #0
+        ; dump the built list to the debug port (16-bit walk:
+        ; DEBUG_EMIT preserves A/X/Y/ZP, clobbers only Z/N, and
+        ; every flag-dependent branch below re-establishes them)
+        lda     #<WBSDAT
+        sta     SCR1
+        lda     #>WBSDAT
+        sta     SCR2                    ; SCR1/2 = read pointer
+        clc
+        lda     SCR1
+        adc     WBCNTL
+        sta     SCR3
+        lda     SCR2
+        adc     WBCNTH
+        sta     SCR4                    ; SCR3/4 = end pointer
 ts17_dl:
-        cpy     WRDLEN
+        lda     SCR1
+        cmp     SCR3
+        bne     ts17_d1
+        lda     SCR2
+        cmp     SCR4
         beq     ts17_de
-        lda     WRDBUF,Y
+ts17_d1:
+        ldy     #0
+        lda     (SCR1),Y
         jsr     DEBUG_EMIT
-        iny
+        inc     SCR1
+        bne     ts17_d2
+        inc     SCR2
+ts17_d2:
         jmp     ts17_dl
 ts17_de:
         lda     #']'
         jsr     DEBUG_EMIT
-        ; expected length?
-        ldy     #0
+        ; expected length? 16-bit scan of TS_words_exp to its NUL
+        lda     #<TS_words_exp
+        sta     SCR1
+        lda     #>TS_words_exp
+        sta     SCR2
+        stz     SCR3
+        stz     SCR4                    ; SCR3/4 = expected length
 ts17_len:
-        lda     TS_words_exp,Y
+        ldy     #0
+        lda     (SCR1),Y
         beq     ts17_lenend
-        iny
+        inc     SCR3
+        bne     ts17_l1
+        inc     SCR4
+ts17_l1:
+        inc     SCR1
+        bne     ts17_len
+        inc     SCR2
         jmp     ts17_len
 ts17_lenend:
-        cpy     WRDLEN
+        lda     SCR3
+        cmp     WBCNTL
         bne     st_t17nf
-        ; byte-for-byte match?
-        ldy     #0
+        lda     SCR4
+        cmp     WBCNTH
+        bne     st_t17nf
+        ; byte-for-byte match? Two 16-bit pointers advanced in
+        ; lockstep; stop when the built pointer reaches the end
+        ; (SCR5/6) -- never walk past the lists.
+        lda     #<WBSDAT
+        sta     SCR1
+        lda     #>WBSDAT
+        sta     SCR2
+        clc
+        lda     SCR1
+        adc     WBCNTL
+        sta     SCR5
+        lda     SCR2
+        adc     WBCNTH
+        sta     SCR6                    ; SCR5/6 = end of built list
+        lda     #<TS_words_exp
+        sta     SCR3
+        lda     #>TS_words_exp
+        sta     SCR4
 ts17_cmp:
-        cpy     WRDLEN
+        lda     SCR1
+        cmp     SCR5
+        bne     ts17_c0
+        lda     SCR2
+        cmp     SCR6
         beq     ts17_ok
-        lda     WRDBUF,Y
-        cmp     TS_words_exp,Y
+ts17_c0:
+        ldy     #0
+        lda     (SCR1),Y
+        cmp     (SCR3),Y
         bne     st_t17nf
-        iny
+        inc     SCR1
+        bne     ts17_c1
+        inc     SCR2
+ts17_c1:
+        inc     SCR3
+        bne     ts17_cmp
+        inc     SCR4
         jmp     ts17_cmp
 ts17_ok:
         bra     st_t17done
@@ -4815,6 +4944,62 @@ t38_v2: tya
 st_t38fail:
         jsr     st_fail
 st_t38done:
+        ; --- T39: the WORDS list exceeds 256 bytes. WORDS_BUILD's
+        ; walker and W_WORDS must handle a list longer than the old
+        ; 8-bit WRDBUF index, which wrapped/truncated at 256. By now
+        ; T21-T37 have defined runtime words (DOUBLE QUAD TADD T28V
+        ; T30 VA32 VB32 ORD32 VC32 TA32 TB32 VA33 SEM TA33 T37V), so
+        ; the built list is > 256 bytes. Checks:
+        ; (a) the 16-bit length has a nonzero high byte (> 255);
+        ; (b) the walk reached the OLDEST word: the list ends with
+        ;     " +" -- a wrapping/truncating walker cannot;
+        ; (c) W_WORDS (streaming, bufferless) leaves the data stack
+        ;     untouched: sentinel 77 below it survives. ---
+        lda     #39
+        sta     CURTEST
+        jsr     WORDS_BUILD             ; WBSDAT = list, WBCNT = length
+        lda     WBCNTH
+        beq     st_t39fail              ; (a) list must exceed 255 bytes
+        ; (b) the last two built bytes must be " +" (space + oldest)
+        sec
+        lda     WBCNTL
+        sbc     #2
+        sta     SCR1
+        lda     WBCNTH
+        sbc     #0                      ; SCR1/2 = WBCNT - 2. The two
+        sta     SCR2                    ; SBCs stay adjacent (the STA
+        clc                             ; between them is flag-safe), so
+        lda     #<WBSDAT               ; the borrow survives into the
+        adc     SCR1                    ; high byte -- and both halves
+        sta     SCR1                    ; get stored before use.
+        lda     #>WBSDAT
+        adc     SCR2
+        sta     SCR2                    ; SCR1/2 = &list[WBCNT-2]
+        ldy     #0
+        lda     (SCR1),Y
+        cmp     #' '
+        bne     st_t39fail
+        iny
+        lda     (SCR1),Y
+        cmp     #'+'
+        bne     st_t39fail
+        ; (c) W_WORDS must not touch the data stack
+        lda     #77
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH                    ; TOS = 77 (sentinel)
+        XCALL W_WORDS                   ; stream the list; ends via
+                                        ; W_CR -> NEXT -> W_RETURN rts
+        lda     TOSL
+        cmp     #77
+        bne     st_t39fail
+        lda     TOSH
+        bne     st_t39fail
+        bra     st_t39done
+st_t39fail:
+        jsr     st_fail
+st_t39done:
 
         ; --- report ---
         lda     TESTFAIL
@@ -4828,6 +5013,26 @@ st_pp:
         inx
         jmp     st_pp
 st_pp_done:
+        ; --- REPL cleanup: put the dictionary and the scheduler back
+        ; into boot state so interactive mode starts clean. The
+        ; self-test defined runtime words (T21-T37), created tasks
+        ; (T32-T36) and left DP/LAST/FIRST_TASK/CUR_TASK wherever
+        ; the last test left them. On the failure path entry halts
+        ; anyway, so the reset only matters here. ---
+        lda     #<DICT_END
+        sta     DPL
+        lda     #>DICT_END
+        sta     DPH
+        lda     #<LAST_WORD
+        sta     LASTL
+        lda     #>LAST_WORD
+        sta     LASTH
+        lda     #<MAIN_TCB
+        sta     FIRST_TASK
+        sta     CUR_TASK
+        lda     #>MAIN_TCB
+        sta     FIRST_TASK+1
+        sta     CUR_TASK+1
         rts
 st_report_fail:
         ldx     #0
@@ -5265,10 +5470,10 @@ T9LOOP:
 
 ;***************************************************************
 ; MAIN_TCB: the boot task's control block (Phase 4). Reserved
-; here (below DICT_END) so WORDS_BUILD's unbounded WRDBUF (at
-; $0640, grows with the dictionary) can never reach it; the doc's
-; $0700 suggestion would collide. .fill keeps it zero-filled in
-; the image; FORTH_INIT sets PRIO/NEXT and the list pointers.
+; here (below DICT_END, outside the region the runtime dictionary
+; grows up through) so nothing can allocate over it. .fill keeps
+; it zero-filled in the image; FORTH_INIT sets PRIO/NEXT and the
+; list pointers.
 ;***************************************************************
 MAIN_TCB:
         .fill 108,0

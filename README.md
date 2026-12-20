@@ -8,7 +8,7 @@ Neo6502 kernel exclusively through its documented API ports (`$FF00`–`$FF04`).
 
 Everything lives in a single source file — `forth/forth.asm` (~5,400 lines):
 dictionary, compiler, interpreter, screen-editor integration, file I/O,
-cooperative multitasking, and a 38-test headless boot self-test.
+cooperative multitasking, and a 39-test headless boot self-test.
 
 ## Repository layout
 
@@ -51,7 +51,9 @@ headless runs.
 ```
 entry ($0800):  sei / cld / SP = $FF
            →  FORTH_INIT     stacks, DP, BASE, scheduler boot state
-           →  SELF_TEST      38 tests, results on the debug port
+           →  SELF_TEST      39 tests, results on the debug port; on PASS
+           │                 DP/LAST and FIRST_TASK/CUR_TASK are reset to
+           │                 boot state so the REPL starts clean
            →  TESTFAIL == 0? → main_loop (PROMPT / READ_LINE / EXEC_LINE)
                              → halt otherwise (test.sh sees no PASS)
 ```
@@ -114,8 +116,7 @@ code-field address (CFA) points at its body, and bodies are threaded code.
 | `$0300`–`$0311` | absolutes: `LAST`/`DP`/FIND results/`ERRFLG`/`TESTFAIL` + test stashes `T33A`/`T33B` |
 | `$0400`–`$04FF` | editor line scratch (`EDLINEBUF`) |
 | `$0500`–`$05FF` | text input buffer (TIB) |
-| `$0600`–`$06FF` | file-I/O + editor scratch (save header `HDRBUF`, editor state) |
-| `$0640`– | `WRDBUF` (WORDS output buffer, grows with the dictionary) |
+| `$0600`–`$06FF` | file-I/O + editor scratch (save header `HDRBUF`, editor state); `$0640`– free (the old `WRDBUF` is gone — `WORDS` streams, and the test list is built at `$4000` through a 16-bit pointer) |
 | `$0800`– | code, then the static dictionary; `DICT_END` just past the last header |
 | `$0800`+DP↑ | runtime dictionary (`HERE`/`ALLOT`, `VARIABLE`, colon bodies, task TCBs) |
 | `$4000`– | editor text store (grows up; keep clear of the dictionary) |
@@ -169,11 +170,14 @@ reentrancy concerns.
   runs only when `*sem != 0`. The flag is never consumed automatically —
   it is a binary the user signals (`SEM 1 !`).
 - **Boot task**: `MAIN_TCB` (priority 10) is reserved as static `.fill`
-  bytes below `DICT_END` and interprets on the global
-  `DATASTK`/`RETBASE` stacks; its context is saved into its TCB only
-  across a yield, so native code (self-test, editor) is transparent to the
-  scheduler. It is deliberately *not* at the spec's suggested `$0700` —
-  `WORDS`' unbounded `WRDBUF` at `$0640` grows into that region.
+  bytes below `DICT_END` — outside the region the runtime dictionary grows
+  up through — and interprets on the global `DATASTK`/`RETBASE` stacks; its
+  context is saved into its TCB only across a yield, so native code
+  (self-test, editor) is transparent to the scheduler. It is deliberately
+  *not* at the spec's suggested `$0700`: historically `WORDS`' `WRDBUF` at
+  `$0640` grew into that region (that buffer is gone now — `WORDS` streams
+  straight to the console and the self-test's list is built at `$4000`
+  through a 16-bit pointer — but `MAIN_TCB` stays put).
 
 ### Screen editor (kernel API group 13)
 
@@ -207,13 +211,15 @@ self-test covers the handshake and the store operations directly.
 
 ## Self-test
 
-38 tests run headlessly at boot and report on the debug port
+39 tests run headlessly at boot and report on the debug port
 (`FORTH SELF-TEST: PASS` / `FAIL` + the failing numbers in hex). Coverage:
 arithmetic and stack ops; colon compilation and control flow (`IF`/`BEGIN`/
 `DO`); `DOVAR`/`VARIABLE` store-fetch; `NUMBER` edge cases; `WORD` parsing
 (length caps, EOF guards); console/kernel handshake; editor group-13
 handshake and text-store movers; `SAVE`/`LOAD` round-trip including
-`FORGET`-style dictionary truncation; `WORDS`; scheduler context save/restore
+`FORGET`-style dictionary truncation; the `WORDS` list walk (exact expected
+string, and a >256-byte list that the old 8-bit buffer index wrapped — plus
+stack balance of the streaming `W_WORDS`); scheduler context save/restore
 (`R>` sentinel), `CREATE_TASK`/`ADD_TASK` (sentinels below the xt survive),
 semaphore gating, `ht_unlink` list surgery (low-byte-collision rejection,
 mid-list splice, head path), `TYPE` cell consumption, `HERE`/`ALLOT`,
@@ -224,10 +230,14 @@ Two hard-won lessons are encoded in the test suite itself:
 - Every 16-bit subtraction must keep its two `sbc`s **adjacent** — a `cmp`
   between them clobbers the borrow (the 6502's CMP updates C to `A ≥ V`),
   which made T27 fail spuriously depending on the image layout.
+- Every byte of a computed 16-bit value must be **stored before use** —
+  T39's first draft computed `WBCNT-2` but forgot `sta SCR2` for the high
+  byte, so the tail check read through a stale pointer (found with
+  per-check-site fail markers + `memory.dump`, not by eye).
 - Every regression test is proven to *fail* on the known-buggy build before
   being trusted (e.g. swapping back a buggy `W_TYPE` hangs T37; a
-  low-byte-only head compare fails T36). A test that cannot fail is not a
-  test.
+  low-byte-only head compare fails T36; an 8-bit-wrapping list builder
+  fails T39). A test that cannot fail is not a test.
 
 ## Development notes
 

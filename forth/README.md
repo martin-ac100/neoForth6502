@@ -15,9 +15,11 @@ retro-computer, written in 6502 assembly for the emulator in
 and starts the emulator with `path:../storage`, so the boot self-test's
 SAVE/LOAD round-trip and interactive `SAVE`/`LOAD` have a place to work.
 
-On boot the system runs a 38-test self-test (reported on the debug port,
-i.e. the emulator's stderr — `FORTH SELF-TEST: PASS`), then drops into the
-interactive loop with a `> ` prompt.
+On boot the system runs a 39-test self-test (reported on the debug port,
+i.e. the emulator's stderr — `FORTH SELF-TEST: PASS`); on PASS the
+dictionary (`DP`/`LAST`) and the scheduler (`FIRST_TASK`/`CUR_TASK`) are
+reset to boot state, then it drops into the interactive loop with a `> `
+prompt.
 
 ## Words
 
@@ -41,8 +43,11 @@ interactive loop with a `> ` prompt.
   edited lines are then interpreted** (multi-line `: ... ;` definitions work
   across editor lines). The editor handles the cursor, insertion and deletion;
   this host only supplies the text store via the group-13 callbacks.
-- `WORDS` prints every dictionary name, newest first, space-separated; it
-  leaves the data stack untouched.
+- `WORDS` prints every dictionary name, newest first, space-separated,
+  streaming straight to the console with `WriteCharacter` (no intermediate
+  buffer — no 255-byte limit); it leaves the data stack untouched. The
+  self-test builds the list through a 16-bit pointer into `$4000` scratch
+  (the old `$0640` `WRDBUF` had an 8-bit index and wrapped past 256 bytes).
 - `'` (tick) parses the next word and pushes its execution token (xt); the xt
   can be run with `EXEC`-style threading or compared. `HERE` pushes the next
   free dictionary byte and `ALLOT` advances `DP` by that many bytes.
@@ -188,10 +193,10 @@ threaded code — no interpreted dispatch loop, no tagged triples:
   returned garbage from `GET_MS` until the order was fixed).
 - The image is self-contained: no `.include` of firmware files is needed.
 - `MAIN_TCB` (108 bytes) is reserved as static bytes below `DICT_END` with
-  `.fill 108,0` (this 64tass build has no `.res`/`.space`). It is *not* at
-  the spec's `$0700`: `WORDS`' unbounded `WRDBUF` at `$0640` grows into
-  that region as the dictionary grows, and the self-test runs `WORDS`
-  before the multitasking tests.
+  `.fill 108,0` (this 64tass build has no `.res`/`.space`) — outside the
+  region the runtime dictionary grows up through. It is *not* at the spec's
+  `$0700`: historically `WORDS`' `WRDBUF` at `$0640` grew into that region
+  (that buffer is gone — `WORDS` streams now — but `MAIN_TCB` stays put).
 - `test.sh` runs with `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy` and a
   timeout; exit 124 (still running at timeout) + the PASS banner means success.
 - The editor FSM cannot be driven headlessly (the emulator injects no keys),
