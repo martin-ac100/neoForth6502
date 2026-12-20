@@ -245,6 +245,20 @@ FN_SPR_HIDE   = $03                         ; 6,3 hide one sprite
 FN_SPR_HIT    = $04                         ; 6,4 collision -> param0 flag
 
 ;---------------------------------------------------------------;
+; Sound API (group 8). Channel count is the compile-time          ;
+; CHANNEL_COUNT (4), so channel 0 is valid even headless. NOTE    ;
+; (8,4 Queue Sound) param layout verified in dispatch_code.h:     ;
+;  +0=ch  +1/+2=freq  +3/+4=duration  +5/+6=slide  +7=source      ;
+;  (fn 4 ignores source; it forces type 0 / volume 100).          ;
+;---------------------------------------------------------------;
+GRP_SOUND     = $08
+FN_SND_RESET  = $01                         ; 8,1 reset all channels
+FN_SND_CHRESET= $02                         ; 8,2 reset one channel (param0)
+FN_SND_BEEP   = $03                         ; 8,3 startup beep (PICO only)
+FN_SND_QUEUE  = $04                         ; 8,4 queue a note
+FN_SND_SFX    = $05                         ; 8,5 play a sound effect
+
+;---------------------------------------------------------------;
 ; Editor memory                                                   ;
 ;---------------------------------------------------------------;
 EDTXTBASE = $4000                          ; text store: lines 1..N,
@@ -3659,6 +3673,84 @@ W_SPR_HIT:
         jsr     PUSH
         jmp     NEXT
 
+;***************************************************************
+; Phase 8: sound primitives (kernel API group 8).
+;
+; SND_TRIGGER is the usual shape (params -> FUNCTION -> COMMAND
+; last -> WaitMessage). The sound queue entries are fire-and-forget:
+; SNDPlay/SFXPlay just enqueue, so nothing blocks headless (the dummy
+; audio driver discards output). BEEP (8,3) is a no-op off-PICO.
+;***************************************************************
+
+; SND_TRIGGER: A = function number; API_PARAMS must already be set.
+SND_TRIGGER:
+        sta     API_FUNCTION
+        lda     #GRP_SOUND
+        sta     API_COMMAND               ; command last: triggers dispatch
+        jsr     WaitMessage
+        rts
+
+; SND-RESET ( -- ): reset the whole sound system (8,1).
+W_SND_RESET:
+        lda     #FN_SND_RESET
+        jsr     SND_TRIGGER
+        jmp     NEXT
+
+; SND-CH-RESET ( ch -- ): reset sound channel ch (8,2).
+W_SND_CH_RESET:
+        jsr     POP                     ; SV = ch
+        lda     SVL
+        sta     API_PARAMS+0
+        lda     #FN_SND_CHRESET
+        jsr     SND_TRIGGER
+        jmp     NEXT
+
+; BEEP ( -- ): play the startup beep (8,3).
+W_BEEP:
+        lda     #FN_SND_BEEP
+        jsr     SND_TRIGGER
+        jmp     NEXT
+
+; SFX ( ch sfx -- ): play sound effect sfx on channel ch (8,5),
+; clearing the channel queue. sfx must be < 24 (SFX_COUNT).
+W_SFX:
+        jsr     POP                     ; SV = sfx, TOS = ch
+        lda     SVL
+        sta     API_PARAMS+1            ; sfx
+        lda     TOSL                    ; ch (TOS)
+        sta     API_PARAMS+0
+        jsr     POP                     ; remove ch
+        lda     #FN_SND_SFX
+        jsr     SND_TRIGGER
+        jmp     NEXT
+
+; NOTE ( ch freq dur slide -- ): queue a note on channel ch (8,4).
+; freq/dur/slide are 16-bit; source (param7) is 0. The kernel forces
+; type 0 / volume 100 for this function.
+W_NOTE:
+        jsr     POP                     ; SV = slide, TOS = dur
+        lda     SVL
+        sta     API_PARAMS+5            ; slide low
+        lda     SVH
+        sta     API_PARAMS+6            ; slide high
+        jsr     POP                     ; SV = dur, TOS = freq
+        lda     SVL
+        sta     API_PARAMS+3            ; dur low
+        lda     SVH
+        sta     API_PARAMS+4            ; dur high
+        jsr     POP                     ; SV = freq, TOS = ch
+        lda     SVL
+        sta     API_PARAMS+1            ; freq low
+        lda     SVH
+        sta     API_PARAMS+2            ; freq high
+        lda     TOSL                    ; ch (TOS)
+        sta     API_PARAMS+0
+        jsr     POP                     ; remove ch
+        stz     API_PARAMS+7            ; source = 0
+        lda     #FN_SND_QUEUE
+        jsr     SND_TRIGGER
+        jmp     NEXT
+
 ; Phase-5 test-only stashes (page 3, free above TESTFAIL=$030D).
 ; Survive EXEC_LINE (which clobbers SCR1-SCR4 and NAMBUF).
 T33A    = $030E                         ; T33: SEM data-cell address
@@ -5329,6 +5421,47 @@ st_t40done:
 st_t41fail:
         jsr     st_fail
 st_t41done:
+        ; --- T42: sound primitives (API group 8). Sentinel 77 below
+        ; everything; SND-RESET / BEEP / SFX / NOTE / SND-CH-RESET must
+        ; all leave API_ERROR == 0 and 77 on TOS. The channel count is
+        ; the compile-time CHANNEL_COUNT (4), so channel 0 is valid even
+        ; headless, and SFX 1 < SFX_COUNT (24). These are fire-and-forget
+        ; queue operations -- nothing blocks, and BEEP (8,3) is a no-op
+        ; off-PICO. NOTE covers the 8,4 queue path the doc's smoke test
+        ; omits. ---
+        lda     #42
+        sta     CURTEST
+        lda     #77
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH                    ; TOS = 77 (sentinel)
+        STLINE  TS_t42sreset            ; SND-RESET
+        lda     API_ERROR
+        FAILJMP st_t42fail
+        STLINE  TS_t42beep              ; BEEP
+        lda     API_ERROR
+        FAILJMP st_t42fail
+        STLINE  TS_t42sfx               ; 0 1 SFX
+        lda     API_ERROR
+        FAILJMP st_t42fail
+        STLINE  TS_t42note              ; 0 440 10 0 NOTE
+        lda     API_ERROR
+        FAILJMP st_t42fail
+        STLINE  TS_t42chreset           ; 0 SND-CH-RESET
+        lda     API_ERROR
+        FAILJMP st_t42fail
+        ; the sentinel must still be on TOS
+        lda     TOSL
+        cmp     #77
+        FAILJMP st_t42fail
+        lda     TOSH
+        FAILJMP st_t42fail
+        XCALL W_DROP
+        bra     st_t42done
+st_t42fail:
+        jsr     st_fail
+st_t42done:
 
         ; --- report ---
         lda     TESTFAIL
@@ -5601,13 +5734,14 @@ TS_words:   .text "WORDS"
 ; T17: exact expected WORDS output (newest first, one leading
 ; space per name, then NUL). Must mirror the DEFW chain below.
 TS_words_exp:
-            .text " SPR-HIT SPR-HIDE SPR-SET SPR-RESET ELLIPSE"
-            .text " RECT LINE PLOT COLOR CLS MS PAUSE ADD_TASK"
-            .text " CREATE_TASK I R> >R VARIABLE ALLOT HERE ' MS?"
-            .text " WORDS EDIT LOAD SAVE LOOP DO UNTIL BEGIN THEN"
-            .text " ELSE IF ; : BASE! DEC HEX U. . TYPE KEY SPACE"
-            .text " CR EMIT C! C@ ! @ NIP OVER SWAP DROP DUP U<"
-            .text " = * NEGATE - +"
+            .text " NOTE SFX BEEP SND-CH-RESET SND-RESET SPR-HIT"
+            .text " SPR-HIDE SPR-SET SPR-RESET ELLIPSE RECT LINE"
+            .text " PLOT COLOR CLS MS PAUSE ADD_TASK CREATE_TASK"
+            .text " I R> >R VARIABLE ALLOT HERE ' MS? WORDS EDIT"
+            .text " LOAD SAVE LOOP DO UNTIL BEGIN THEN ELSE IF ;"
+            .text " : BASE! DEC HEX U. . TYPE KEY SPACE CR EMIT"
+            .text " C! C@ ! @ NIP OVER SWAP DROP DUP U< = * NEGATE"
+            .text " - +"
             .byte 0
 ; T18: 70-char word ("0123456789" x 7). With the R1 fix WORD must
 ; cap the NAMBUF count at 63 and never touch zero page above $9F.
@@ -5760,6 +5894,16 @@ TS_t41hit:   .text "0 1 8 SPR-HIT"
             .byte 0
 TS_t41hide:  .text "0 SPR-HIDE"
             .byte 0
+TS_t42sreset: .text "SND-RESET"
+            .byte 0
+TS_t42beep:   .text "BEEP"
+            .byte 0
+TS_t42sfx:    .text "0 1 SFX"
+            .byte 0
+TS_t42note:   .text "0 440 10 0 NOTE"
+            .byte 0
+TS_t42chreset: .text "0 SND-CH-RESET"
+            .byte 0
 
 ; editor self-test (T12) line contents, copied into EDLINEBUF
 TS_edAB:    .text "AB"
@@ -5900,8 +6044,13 @@ H_SPRRESET: DEFW H_ELLIPSE,    9,        W_SPR_RESET,  "SPR-RESET"
 H_SPRSET:  DEFW H_SPRRESET,    7,        W_SPR_SET,    "SPR-SET"
 H_SPRHIDE: DEFW H_SPRSET,      8,        W_SPR_HIDE,   "SPR-HIDE"
 H_SPRHIT:  DEFW H_SPRHIDE,     7,        W_SPR_HIT,    "SPR-HIT"
+H_SNDRESET: DEFW H_SPRHIT,     9,        W_SND_RESET,  "SND-RESET"
+H_SNDCHRST: DEFW H_SNDRESET,   12,       W_SND_CH_RESET, "SND-CH-RESET"
+H_BEEP:    DEFW H_SNDCHRST,    4,        W_BEEP,       "BEEP"
+H_SFX:     DEFW H_BEEP,        3,        W_SFX,        "SFX"
+H_NOTE:    DEFW H_SFX,         4,        W_NOTE,       "NOTE"
 
-LAST_WORD = H_SPRHIT
+LAST_WORD = H_NOTE
 DICT_END  = *
 
 ;***************************************************************
