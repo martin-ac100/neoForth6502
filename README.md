@@ -6,6 +6,12 @@ A complete, self-contained interactive Forth system for the
 the emulator in [`../neo6502-firmware`](../neo6502-firmware) and talks to the
 Neo6502 kernel exclusively through its documented API ports (`$FF00`–`$FF04`).
 
+![Neo6502 FORTH: logo, startup banner and the `> ` prompt](images/forth-banner.png)
+
+*The production build (`FORTHBOOT.neo`) booting in the emulator: table-driven
+logo, startup banner (`N BYTES FREE` = the dictionary's growth room below the
+editor text store), and the REPL prompt.*
+
 Everything lives in a single source file — `forth/forth.asm` (~6,400 lines):
 dictionary, compiler, interpreter, screen-editor integration, file I/O,
 graphics/sprite/sound primitives, cooperative multitasking, and a 46-test
