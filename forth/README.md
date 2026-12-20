@@ -15,7 +15,7 @@ retro-computer, written in 6502 assembly for the emulator in
 and starts the emulator with `path:../storage`, so the boot self-test's
 SAVE/LOAD round-trip and interactive `SAVE`/`LOAD` have a place to work.
 
-On boot the system runs a 39-test self-test (reported on the debug port,
+On boot the system runs a 43-test self-test (reported on the debug port,
 i.e. the emulator's stderr — `FORTH SELF-TEST: PASS`); on PASS the
 dictionary (`DP`/`LAST`) and the scheduler (`FIRST_TASK`/`CUR_TASK`) are
 reset to boot state, then it drops into the interactive loop with a `> `
@@ -26,11 +26,15 @@ prompt.
 | | | | |
 |---|---|---|---|
 | `+` `-` `*` `NEGATE` | `=` `U<` | `DUP` `DROP` `SWAP` `OVER` `NIP` | `@` `!` `C@` `C!` |
-| `EMIT` `CR` `SPACE` `KEY` `TYPE` | `.` `U.` | `HEX` `DEC` `BASE!` | `:` `;` |
+| `EMIT` `CR` `SPACE` `KEY` `KEY?` `TYPE` | `.` `U.` | `HEX` `DEC` `BASE!` | `:` `;` |
 | `IF` `ELSE` `THEN` | `BEGIN` `UNTIL` | `DO` `LOOP` `I` | `SAVE` `LOAD` `EDIT` |
 | `'` | `HERE` `ALLOT` | `VARIABLE` | `>R` `R>` |
 | `MS?` | `WORDS` | | |
 | `PAUSE` | `MS` | `CREATE_TASK` | `ADD_TASK` |
+| `SPAWN` | `PRIO!` | `SEM!` | |
+| `CLS` | `COLOR` `PLOT` | `LINE` `RECT` `ELLIPSE` | |
+| `SPR-RESET` | `SPR-SET` | `SPR-HIDE` | `SPR-HIT` |
+| `SND-RESET` | `SND-CH-RESET` | `BEEP` | `NOTE` `SFX` |
 
 - Numbers on the input line compile as literals (decimal, or hex in `HEX` mode).
 - `:` / `;` define colon words; `IF ELSE THEN`, `BEGIN UNTIL`, `DO LOOP` are
@@ -61,6 +65,40 @@ prompt.
 - `MS n` suspends the current task for `n` ms (busy-wait on the 100 Hz timer)
   and switches to the highest-priority ready task; `PAUSE` is `MS 0` — an
   immediate yield. See *Cooperative multitasking*.
+- `KEY? ( -- c )` is the non-blocking key read (kernel group 2 fn 1): it pushes
+  the ASCII code, or `0` when no key is pending. `KEY ( -- c )` is the
+  *cooperative* blocking read — a colon-definition `BEGIN`-`UNTIL` loop that
+  polls `KEY?` and `PAUSE`s while it is `0`, so it never freezes the CPU and
+  background tasks keep running while you wait for a key.
+- `SPAWN ( xt prio -- task_addr )` is the ergonomic one-shot spawner: it
+  `CREATE_TASK`s the xt, stores `prio` into the TCB (`PRIO!`), `ADD_TASK`s it,
+  and returns the task address. `PRIO! ( task_addr prio -- )` and
+  `SEM! ( task_addr sem_addr -- )` poke a task's priority / semaphore address
+  directly (both `( addr val -- )`, consuming both cells like `!`).
+
+### Graphics, sprites and sound (kernel API groups 5 / 6 / 8)
+
+- **Graphics** (group 5): `CLS ( -- )` clears the screen (group 2 fn 12,
+  `CONClearScreen` — it erases *both* the graphics layer and console memory;
+  group 5 has no clear, its fn 34 only resets the palette). `COLOR ( fg -- )`
+  sets the draw colour (5,64). `PLOT ( x y -- )` draws a pixel (5,5);
+  `LINE`/`RECT`/`ELLIPSE ( x1 y1 x2 y2 -- )` draw a line / rectangle / ellipse
+  (5,2 / 5,3 / 5,4). All coordinates are 16-bit little-endian pairs.
+- **Sprites** (group 6): `SPR-RESET ( -- )` (6,1), `SPR-SET ( id x y img flip
+  -- )` (6,2), `SPR-HIDE ( id -- )` (6,3), `SPR-HIT ( id1 id2 dist -- flag )`
+  (6,4, collision; the flag comes back from param0). `SPR-SET` follows the
+  kernel's `$80`/`$8080` "no-update" sentinels for x/y/img/flip. **Quirk:** on
+  a bare emulator `gfxObjectMemory` is empty (only a group-3 file load to
+  `$FFFF` fills it), so `SPR-SET` with a *real* image id resolves via
+  `GFXFindImage` → `-1` → `SPRUpdate` returns **error 2**; pass the `$80`
+  no-update image sentinel (decimal `128`) instead, which still moves the
+  sprite (a zero-size draw is a safe no-op).
+- **Sound** (group 8): `SND-RESET ( -- )` (8,1), `SND-CH-RESET ( ch -- )` (8,2),
+  `BEEP ( -- )` (8,3, a no-op off-PICO), `NOTE ( ch freq dur slide -- )` (8,4,
+  queues a note; freq/dur/slide are 16-bit), `SFX ( ch sfx -- )` (8,5, plays a
+  sound effect, `sfx < 24`). The channel count is the compile-time
+  `CHANNEL_COUNT` (4), so channel 0 is valid even headless. Queue entries are
+  fire-and-forget (nothing blocks under the dummy audio driver).
 
 Example session:
 
@@ -77,6 +115,42 @@ Example session:
 
 (`DO`..`LOOP` runs the loop; `I` reads the loop index inside colon code.
 `>R`/`R>` move values to and from the Forth return stack.)
+
+### Interactive background task
+
+Because the REPL's `KEY`/`READ_LINE` are cooperative (they `PAUSE` while
+waiting for keys), a spawned task keeps running *while you type* at the `> `
+prompt — the old blocking `ReadLine` froze the CPU and starved every task.
+
+Spawn a task that ticks and beeps every 500 ms, then keep interacting:
+
+```
+> VARIABLE TICK
+> : CHIME  BEGIN  BEEP  500 MS  TICK @ 1 + DUP TICK SWAP !
+              TICK @ 10 U<  UNTIL ;
+> ' CHIME 5 SPAWN DROP
+```
+
+`CHIME` runs at priority 5 (ahead of the boot task's 10): it beeps, yields for
+500 ms, bumps `TICK`, and loops until `TICK` reaches 10 — then it falls off the
+end of its body, `W_TASK_HALT` unlinks it, and it stops on its own. While it
+runs you can still type `2 2 + .`, `WORDS`, etc. at the prompt; each `>` line
+you submit is interpreted between the task's yields. (`' CHIME 5 SPAWN` is the
+xt + priority form; `SPAWN` returns the task address, `DROP` it if unused.)
+
+Caveats on a bare emulator: `BEEP` (8,3) is a no-op off-PICO, and `SPR-SET`
+with a *real* image id returns error 2 until a graphics image set is loaded to
+`$FFFF` (see the sprite note above) — pass the `$80` no-update image sentinel
+(decimal `128`) to move a sprite without an image. For a fully visible demo
+without an image set, draw with the group-5 graphics words instead (they render
+to the graphics layer with no image set needed):
+
+```
+> VARIABLE N
+> : PAINT  BEGIN  1 COLOR  N @ 10 * 50 PLOT
+              300 MS  N @ 1 + DUP N SWAP !  N @ 20 U<  UNTIL ;
+> ' PAINT 5 SPAWN DROP
+```
 
 ## Cooperative multitasking
 
@@ -110,7 +184,14 @@ reentrancy concerns.
 - The boot task (`MAIN_TCB`, reserved as static bytes below `DICT_END`)
   interprets on the global `DATASTK`/`RETBASE` stacks; its context is saved
   into its TCB only across a yield, so native code (self-test, editor) is
-  transparent to the scheduler.
+  transparent to the scheduler. The interactive REPL is *not* transparent:
+  `READ_LINE` runs a cooperative colon-definition line reader (`RDLDEF`) that
+  `PAUSE`s on every idle poll of `KEY?`, so background tasks run while you wait
+  at the `> ` prompt. (A native wait loop could not do this — `W_MS` resumes a
+  suspended task at the next xt in the thread stream via `jmp NEXT`, never via
+  `rts` back into native code — which is why `KEY`/`READ_LINE` are colon words.)
+- `SPAWN ( xt prio -- task_addr )` bundles `CREATE_TASK` + `PRIO!` + `ADD_TASK`
+  into one step for ergonomic spawning.
 
 Example:
 
@@ -118,6 +199,12 @@ Example:
 : TICK  FLAG 1 ! PAUSE ;        \ set a flag, yield
 FLAG 0 ! ' TICK CREATE_TASK  ADD_TASK   \ schedule it
 PAUSE                                  \ let it run
+```
+
+…or the one-step form:
+
+```
+FLAG 0 ! ' TICK 5 SPAWN DROP   \ create, set priority 5, add, run
 ```
 
 ## Memory map
@@ -136,8 +223,10 @@ Zero page: TOS mirrored at `$00`–`$01`, DSP `$02`–`$03`, SV `$04`–`$05`,
 Forth-RS pointer `$06`–`$07`, `BASE`/`STATE` `$08`–`$09`, the DTC work
 register `WL:WH` `$0A`–`$0B` (NEXT's `jmp (WL)`; `$0A` also dodges the
 `JMP ($xxFF)` page-boundary bug) and instruction pointer `IPL:IPH`
-`$0C`–`$0D`, the test-only DP stash `DP0` `$10`–`$11` (free ever since
-`NAMBUF` moved), the scheduler state `$22`–`$2C` (`FIRST_TASK`, `CUR_TASK`,
+`$0C`–`$0D`, the test-only/scratch stashes `DP0` `$10`–`$11`, `WORDS_BUILD`
+write pointer/length `WBPT`/`WBCNT` `$12`–`$15` and T43's `T43A`/`T43B`
+`$16`–`$19` (all free since `NAMBUF` moved), the scheduler state `$22`–`$2C`
+(`FIRST_TASK`, `CUR_TASK`,
 `TMP_TASK`, `NOW`, `FWAKE`, `HAS_WAIT`), scratch and pointers to `$4F`,
 editor deref pointers at
 `$50`/`$52`/`$54` (must be zero page for `(zp),Y`), and the word-parse

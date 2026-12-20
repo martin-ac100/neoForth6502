@@ -6,9 +6,10 @@ A complete, self-contained interactive Forth system for the
 the emulator in [`../neo6502-firmware`](../neo6502-firmware) and talks to the
 Neo6502 kernel exclusively through its documented API ports (`$FF00`–`$FF04`).
 
-Everything lives in a single source file — `forth/forth.asm` (~5,400 lines):
+Everything lives in a single source file — `forth/forth.asm` (~6,300 lines):
 dictionary, compiler, interpreter, screen-editor integration, file I/O,
-cooperative multitasking, and a 39-test headless boot self-test.
+graphics/sprite/sound primitives, cooperative multitasking, and a 43-test
+headless boot self-test.
 
 ## Repository layout
 
@@ -51,7 +52,7 @@ headless runs.
 ```
 entry ($0800):  sei / cld / SP = $FF
            →  FORTH_INIT     stacks, DP, BASE, scheduler boot state
-           →  SELF_TEST      39 tests, results on the debug port; on PASS
+           →  SELF_TEST      43 tests, results on the debug port; on PASS
            │                 DP/LAST and FIRST_TASK/CUR_TASK are reset to
            │                 boot state so the REPL starts clean
            →  TESTFAIL == 0? → main_loop (PROMPT / READ_LINE / EXEC_LINE)
@@ -93,9 +94,13 @@ code-field address (CFA) points at its body, and bodies are threaded code.
 
 ### Interpreter and compiler
 
-- Input arrives as whole lines (kernel `ReadLine`) into the TIB at `$0500`
-  (`[len][chars]`); `WORD` parses tokens into the upper-casing `NAMBUF`
-  (`$60`–`$9F`, 63-char names), `NUMBER` converts them in `BASE`.
+- Input arrives as whole lines into the TIB at `$0500` (`[len][chars]`),
+  assembled by the *cooperative* line reader (`RDLDEF`): it polls the
+  non-blocking key read (`KEY?`, kernel group 2 fn 1) and `PAUSE`s while the
+  queue is empty, so background tasks keep running at the `> ` prompt.
+  (`ReadLine`/`ReadCharacter` would freeze the CPU.) `WORD` parses tokens
+  into the upper-casing `NAMBUF` (`$60`–`$9F`, 63-char names), `NUMBER`
+  converts them in `BASE`.
 - In interpret state (`STATE = 0`) words execute immediately; in compile
   state (`:` … `;`) unknown words compile their xt, numbers compile
   literals, immediates run. `DO…LOOP` pushes a loop frame on the Forth
@@ -125,7 +130,8 @@ code-field address (CFA) points at its body, and bodies are threaded code.
 Zero page: TOS mirrored at `$00/$01`, DSP `$02/$03`, SV `$04/$05`,
 Forth-RS pointer `$06/$07`, `BASE`/`STATE` `$08/$09`, DTC work registers
 `WL:WH` `$0A/$0B`, instruction pointer `IPL:IPH` `$0C/$0D`, test-only DP
-stash `DP0` `$10/$11`, scheduler state `$22`–`$2C` (`FIRST_TASK`, `CUR_TASK`,
+stash `DP0` `$10/$11` and T43's stashes `T43A`/`T43B` `$16`–`$19` (free ever
+since `NAMBUF` moved), scheduler state `$22`–`$2C` (`FIRST_TASK`, `CUR_TASK`,
 `TMP_TASK`, `NOW`, `FWAKE`, `HAS_WAIT`), scratch/pointers to `$4F`,
 `CURTEST` (current self-test number) at `$3E`.
 
@@ -178,6 +184,17 @@ reentrancy concerns.
   `$0640` grew into that region (that buffer is gone now — `WORDS` streams
   straight to the console and the self-test's list is built at `$4000`
   through a 16-bit pointer — but `MAIN_TCB` stays put).
+- **The REPL yields**: `READ_LINE` runs a cooperative colon-definition line
+  reader (`RDLDEF`) that polls `KEY?` and `PAUSE`s while no key is pending,
+  so background tasks run *while you type* at the `> ` prompt. This had to
+  be a colon definition: a native internal wait loop cannot survive a
+  scheduler suspension (`W_MS` saves the IPL and `load_context` resumes with
+  `jmp NEXT` at the next xt in the thread stream, never via `rts` back into
+  native code). `KEY` is the same shape for single keys.
+- **Spawning ergonomics**: `SPAWN ( xt prio -- task_addr )` bundles
+  `CREATE_TASK` + `PRIO!` + `ADD_TASK` into one step; `PRIO! ( task_addr
+  prio -- )` and `SEM! ( task_addr sem -- )` poke TCB fields directly (both
+  consume two cells, like `!`).
 
 ### Screen editor (kernel API group 13)
 
@@ -199,8 +216,9 @@ self-test covers the handshake and the store operations directly.
   reads it back and re-links. Both use channel I/O (open/store-or-load/read/
   write/close); `run.sh`/`test.sh` point the emulator at a `path:` storage
   directory for this.
-- Console input via `ReadLine`/`ReadCharacter` (non-blocking key poll for
-  the console group), output via `WriteCharacter`; `MS?` reads the kernel
+- Console input via `KEY?` (kernel group 2 fn 1, `KBDGetKey`: ASCII code or
+  `0` when the queue is empty) polled by the cooperative `KEY`/`READ_LINE`
+  colon definitions; output via `WriteCharacter`; `MS?` reads the kernel
   timer (`GET_MS`: 100 Hz ticks, converted to ms).
 - **API call order matters**: the emulator dispatches a message
   synchronously on the *write* to `API_COMMAND` (`$FF00`) using whatever
@@ -211,7 +229,7 @@ self-test covers the handshake and the store operations directly.
 
 ## Self-test
 
-39 tests run headlessly at boot and report on the debug port
+43 tests run headlessly at boot and report on the debug port
 (`FORTH SELF-TEST: PASS` / `FAIL` + the failing numbers in hex). Coverage:
 arithmetic and stack ops; colon compilation and control flow (`IF`/`BEGIN`/
 `DO`); `DOVAR`/`VARIABLE` store-fetch; `NUMBER` edge cases; `WORD` parsing
@@ -223,9 +241,13 @@ stack balance of the streaming `W_WORDS`); scheduler context save/restore
 (`R>` sentinel), `CREATE_TASK`/`ADD_TASK` (sentinels below the xt survive),
 semaphore gating, `ht_unlink` list surgery (low-byte-collision rejection,
 mid-list splice, head path), `TYPE` cell consumption, `HERE`/`ALLOT`,
-`MAIN_TCB` priority init, and the 16-bit editor move (261-byte tail).
+`MAIN_TCB` priority init, the 16-bit editor move (261-byte tail), graphics/
+sprite/sound API words (sentinel-checked, error-code verified), and T43: a
+spawned background task (priority 5) that increments a counter three times
+while the MAIN task waits in the cooperative `KEY?`/`PAUSE` loop — proving
+MAIN's sentinel survives scheduler suspend/resume through `MAIN_TCB`.
 
-Two hard-won lessons are encoded in the test suite itself:
+Hard-won lessons are encoded in the test suite itself:
 
 - Every 16-bit subtraction must keep its two `sbc`s **adjacent** — a `cmp`
   between them clobbers the borrow (the 6502's CMP updates C to `A ≥ V`),
@@ -234,10 +256,14 @@ Two hard-won lessons are encoded in the test suite itself:
   T39's first draft computed `WBCNT-2` but forgot `sta SCR2` for the high
   byte, so the tail check read through a stale pointer (found with
   per-check-site fail markers + `memory.dump`, not by eye).
+- A word taking `( addr val -- )` must consume **both** cells (two `POP`s,
+  like `!`) — T43's first `PRIO!`/`SEM!` popped once, left the task address
+  on the stack, and desynced `SPAWN` (the sentinel check caught it).
 - Every regression test is proven to *fail* on the known-buggy build before
   being trusted (e.g. swapping back a buggy `W_TYPE` hangs T37; a
   low-byte-only head compare fails T36; an 8-bit-wrapping list builder
-  fails T39). A test that cannot fail is not a test.
+  fails T39; a one-POP `PRIO!` fails T43). A test that cannot fail is not
+  a test.
 
 ## Development notes
 
