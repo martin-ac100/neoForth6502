@@ -3764,7 +3764,20 @@ dl_solo:
         lda     LOGO_DATA,X
         inx
         sta     API_PARAMS+0
-        tya                       ; FUNCTION = opcode
+        ; The solo opcodes are table-local, NOT kernel function
+        ; numbers: op $01 (set colour) must go out as kernel fn 64
+        ; ($40, GFXSetDrawColour) and op $05 (solid flag) as fn 65
+        ; ($41, GFXSetSolidFlag). Sending the raw opcode instead
+        ; would hit fn 1 (GFXSetDefaults -- which re-reads five
+        ; param bytes and leaves pixelXor stale, so every later
+        ; draw comes out black) and fn 5 (PIXEL -- stray dots
+        ; instead of a fill flag), and the logo would be invisible.
+        cpy     #5
+        bne     dl_scol
+        lda     #FN_GFX_SOLID     ; 5,65 solid-fill flag
+        bra     dl_trig
+dl_scol:
+        lda     #FN_GFX_COLOR     ; 5,64 set draw colour
 dl_trig:
         sta     API_FUNCTION
         lda     #GRP_GRAPHICS
@@ -5922,7 +5935,12 @@ st_t44done:
         ; DERROR on entry and the graphics handlers never set it) and
         ; must not touch the data stack -- sentinel 77 has to survive.
         ; Drawing is idempotent: st_pp_done clears the screen and
-        ; redraws the logo after the self-test. ---
+        ; redraws the logo after the self-test. NOTE: API_ERROR == 0
+        ; cannot catch a wrong function mapping (the dl_solo bug:
+        ; sending solo opcodes raw made colour go to fn 1
+        ; GFXSetDefaults, leaving pixelXor stale so every draw came
+        ; out black -- invisible). Framebuffer visibility is verified
+        ; out-of-band by reading the emulator's graphicsMemory. ---
         lda     #45
         sta     CURTEST
         lda     #77
