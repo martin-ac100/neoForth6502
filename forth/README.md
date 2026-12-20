@@ -12,25 +12,30 @@ retro-computer, written in 6502 assembly for the emulator in
 ```
 
 `run.sh` assembles `forth.asm` to `forth.neo` (raw image loaded at `$0800`)
-and starts the emulator with `path:../storage`, so the boot self-test's
-SAVE/LOAD round-trip and interactive `SAVE`/`LOAD` have a place to work.
+and starts the emulator with `path:../storage`, so interactive `SAVE`/`LOAD`
+have a place to work.
 
-On boot the system runs a 45-test self-test (reported on the debug port,
-i.e. the emulator's stderr — `FORTH SELF-TEST: PASS`); on PASS the
-dictionary (`DP`/`LAST`) and the scheduler (`FIRST_TASK`/`CUR_TASK`) are
-reset to boot state, then the video startup runs: the stacks are reset, the
-console is wiped, a logo band is drawn across the top (`DRAW_LOGO`, a
-table-driven renderer over the static `LOGO_DATA` bytecode table), and the
-banner prints —
+On boot the production build (`run.sh`, `-D TESTBOOT=0`) goes straight to
+the video startup: the stacks are reset, the console is wiped, a logo band is
+drawn across the top (`DRAW_LOGO`, a table-driven renderer over the static
+`LOGO_DATA` bytecode table), and the banner prints —
 
     NEO6502 FORTH  (65C02 DTC + MULTITASKING)
-    45/45 TESTS OK -- N BYTES FREE -- TYPE WORDS
+    N BYTES FREE -- TYPE WORDS
 
-(N = `$4000 - HERE`, the dictionary's growth room below the editor text
-store), followed by a blank line so the `> ` prompt starts neatly
-underneath, and it drops into the interactive loop. On FAIL the console
-shows `FORTH SELF-TEST: FAIL` instead and the machine halts (the debug-port
-report is the only place the failing test numbers appear).
+(N = `$8000 - HERE`, the dictionary's growth room below the editor text
+store — 24,071 bytes at boot), followed by a blank line so the `> ` prompt
+starts neatly underneath, and it drops into the interactive loop.
+
+The 45-test boot self-test is CI-only: `test.sh` assembles with
+`-D TESTBOOT=1` and runs it at boot (reported on the debug port, i.e. the
+emulator's stderr — `FORTH SELF-TEST: PASS`); on PASS the dictionary
+(`DP`/`LAST`) and the scheduler (`FIRST_TASK`/`CUR_TASK`) are reset to boot
+state, and the banner's second line gains a `45/45 TESTS OK -- ` prefix.
+On FAIL the console shows `FORTH SELF-TEST: FAIL` instead and the machine
+halts (the debug-port report is the only place the failing test numbers
+appear). The production build omits the self-test entirely — the test code
+is still in the source, just not run.
 
 ## Words
 
@@ -61,7 +66,7 @@ report is the only place the failing test numbers appear).
 - `WORDS` prints every dictionary name, newest first, space-separated,
   streaming straight to the console with `WriteCharacter` (no intermediate
   buffer — no 255-byte limit); it leaves the data stack untouched. The
-  self-test builds the list through a 16-bit pointer into `$4000` scratch
+  self-test builds the list through a 16-bit pointer into `$A000` scratch
   (the old `$0640` `WRDBUF` had an 8-bit index and wrapped past 256 bytes).
 - `'` (tick) parses the next word and pushes its execution token (xt); the xt
   can be run with `EXEC`-style threading or compared. `HERE` pushes the next
@@ -224,11 +229,12 @@ FLAG 0 ! ' TICK 5 SPAWN DROP   \ create, set priority 5, add, run
 
 | Region | Use |
 |---|---|
-| `$0800`– | code, then the dictionary (grows up from `DICT_END`, just past the last static header) |
+| `$0800`– | code, then the dictionary (grows up from `DICT_END`, just past the last static header — 24,071 B of room up to `$8000`) |
 | `$0400` | editor line scratch (`EDLINEBUF`) |
 | `$0500` | text input buffer (`TIB`) |
 | `$0200` | Forth return stack (grows up) |
-| `$4000` | editor text store (grows up; keep clear of the dictionary) |
+| `$8000` | editor text store (grows up; keep clear of the dictionary) |
+| `$A000` | `WBSDAT` — WORDS_BUILD self-test list (test build only) |
 | `$BFF0`↓ | data stack (grows down) |
 | `$0100`– | hardware stack (6502) — this page is reserved exclusively for the stack; no Forth variables live here |
 
@@ -299,8 +305,10 @@ threaded code — no interpreted dispatch loop, no tagged triples:
   region the runtime dictionary grows up through. It is *not* at the spec's
   `$0700`: historically `WORDS`' `WRDBUF` at `$0640` grew into that region
   (that buffer is gone — `WORDS` streams now — but `MAIN_TCB` stays put).
-- `test.sh` runs with `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy` and a
+- `test.sh` assembles with `-D TESTBOOT=1` (the 45-test boot self-test),
+  runs with `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy` and a
   timeout; exit 124 (still running at timeout) + the PASS banner means success.
+  `run.sh`/`make_hw.sh` build with `-D TESTBOOT=0` and skip the self-test.
 - The editor FSM cannot be driven headlessly (the emulator injects no keys),
   so the self-test covers the group-13 handshake (T11) and the text-store
   operations directly (T12); interactive behaviour needs `./run.sh`.

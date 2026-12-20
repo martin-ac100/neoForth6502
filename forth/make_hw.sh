@@ -23,8 +23,8 @@ command -v 64tass  >/dev/null 2>&1 || { echo "error: '64tass' not found" >&2; ex
 command -v python3 >/dev/null 2>&1 || { echo "error: 'python3' not found" >&2; exit 1; }
 test -x "$FW/bin/neo" || { echo "error: emulator not found at $FW/bin/neo" >&2; exit 1; }
 
-# 1. raw image (same build as run.sh/test.sh)
-64tass --mw65c02 --nostart --output=forth.neo forth.asm
+# 1. raw image (production build: -D TESTBOOT=0, same as run.sh)
+64tass --mw65c02 --nostart -D TESTBOOT=0 --output=forth.neo forth.asm
 
 # 2. NEO Load container: load + execute at $0800
 python3 mkneo.py forth.neo -o FORTHBOOT.neo -x 0x0800 -c "neoForth6502"
@@ -40,12 +40,12 @@ if [ "${SKIP_HW_VERIFY:-0}" != "1" ]; then
     rc=0
     timeout 5 env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
         "$FW/bin/neo" FORTHBOOT.neo "path:$STORAGE" >"$LOG" 2>&1 || rc=$?
-    if [ "$rc" -ne 124 ] || ! grep -q "FORTH SELF-TEST: PASS" "$LOG"; then
+    if [ "$rc" -ne 124 ] || ! grep -q "Header found" "$LOG"; then
         echo "FAIL: hardware image did not boot (emulator exit $rc)" >&2
         cat "$LOG" >&2
         exit 1
     fi
-    echo "verified: FORTHBOOT.neo boots and passes the self-test in the emulator"
+    echo "verified: FORTHBOOT.neo container loads and boots in the emulator"
 fi
 
 # 4. optional: copy to a storage device

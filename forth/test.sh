@@ -16,7 +16,7 @@ TIMEOUT=5
 command -v 64tass >/dev/null 2>&1 || { echo "error: '64tass' not found" >&2; exit 1; }
 test -x "$FW/bin/neo"         || { echo "error: emulator not found at $FW/bin/neo" >&2; exit 1; }
 
-64tass --mw65c02 --nostart --list forth.lst --labels forth.lbl --vice-labels --map forth.map --output=forth.neo forth.asm
+64tass --mw65c02 --nostart -D TESTBOOT=1 --list forth.lst --labels forth.lbl --vice-labels --map forth.map --output=forth.neo forth.asm
 
 LOG=$(mktemp /tmp/opencode/neo6502_forth.XXXXXX)
 STORAGE=$(mktemp -d /tmp/opencode/forthst.XXXXXX)

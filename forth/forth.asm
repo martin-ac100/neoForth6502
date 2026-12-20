@@ -14,7 +14,15 @@
 ;
 ; Build & test (from the forth/ directory):
 ;   ./run.sh     assemble + run in the emulator (window)
-;   ./test.sh    headless self-test (debug port -> stderr)
+;   ./test.sh    headless CI build: -D TESTBOOT=1, runs the 45-test
+;                boot self-test (debug port -> stderr)
+;   ./make_hw.sh real-hardware image (FORTHBOOT.neo)
+; TESTBOOT selects the boot path: =1 (CI) assembles in and runs the
+; 45-test boot self-test; =0 (production: run.sh, make_hw.sh) assembles
+; the self-test -- code, helpers, messages and data -- OUT entirely and
+; boots straight to logo + banner + REPL. 64tass has no "is-defined"
+; test, so TESTBOOT must always be passed with -D (a bare
+; "64tass forth.asm" needs -D TESTBOOT=0 or 1).
 ;
 ; One contiguous image loaded at $0800 (overwrites BASIC).
 ;
@@ -29,7 +37,7 @@
 ;   $0500-$05FF terminal input buffer (TIB)
 ;   $0600-$07FF file-I/O + editor scratch (save header, errors, vars)
 ;   $0800-      code, then the dictionary (grows up)
-;   $4000-      editor text store (grows up; keep clear of dictionary)
+;   $8000-      editor text store (grows up; keep clear of dictionary)
 ;   $B000-$BFF0 data stack (grows down)
 ;
 ; Cell = 16-bit little-endian. TOS mirrored at $00/$01.
@@ -140,19 +148,20 @@ RETBASE = $0200
 NAMBUFB = $0400
 TIBBASE = $0500
 DATASTK = $BFF0
-WBSDAT  = $4400                       ; WORDS_BUILD scratch: the built list
-                                      ; goes to $4400 -- NOT to EDTXTBASE:
-                                      ; the self-test's runtime dictionary
-                                      ; (T21-T43's words, variables and task
-                                      ; TCBs) grows past $4000 at its peak,
-                                      ; and a $4000 list would be built over
-                                      ; those very headers while WORDS_BUILD
-                                      ; walks them (LAST itself lands in the
-                                      ; list zone), breaking every later
-                                      ; FIND. $4400 clears the peak (~$42xx)
-                                      ; with room for the ~800-byte list, and
-                                      ; T38's move scratch lives at $4800,
-                                      ; above the list's ~$4720 end. The old
+WBSDAT  = $A000                       ; WORDS_BUILD scratch: the built list
+                                      ; goes to $A000 -- above the runtime
+                                      ; dictionary ceiling (EDTXTBASE $8000):
+                                      ; a user can define words up to $8000,
+                                      ; so a list built below that (the old
+                                      ; $4400) would be written over live
+                                      ; headers while WORDS_BUILD walks them
+                                      ; (LAST itself lands in the list zone),
+                                      ; breaking every later FIND. $A000
+                                      ; clears the whole dictionary zone with
+                                      ; room for the list and stays below the
+                                      ; data stack ($BFF0). T38's move scratch
+                                      ; lives at $4800, clear of the self-test
+                                      ; dictionary peak (~$42xx). The old
                                       ; WRDBUF at $0640 had an 8-bit index
                                       ; -- the list wrapped/truncated past
                                       ; 255 bytes (WORDS regression, T39).
@@ -274,12 +283,15 @@ FN_SND_SFX    = $05                         ; 8,5 play a sound effect
 ;---------------------------------------------------------------;
 ; Editor memory                                                   ;
 ;---------------------------------------------------------------;
-EDTXTBASE = $4000                          ; text store: lines 1..N,
+EDTXTBASE = $8000                          ; text store: lines 1..N,
                                            ; each [len:1][chars...].
-                                           ; Sits well above the runtime
+                                           ; Sits above the runtime
                                            ; dictionary (which grows up
-                                           ; from DICT_END ~$1DCA) and
-                                           ; below the data stack ($BFF0).
+                                           ; from DICT_END to here:
+                                           ; ~17 KB CI / ~24 KB production
+                                           ; of new-word room) and
+                                           ; below WBSDAT ($A000) and the
+                                           ; data stack ($BFF0).
 EDLINEMAX = 255                           ; longest editable line
 EDLINEBUF = $0400                         ; [len][chars] scratch for
                                            ; the GETLINE/PUTLINE pair
@@ -311,9 +323,15 @@ entry:
         cld
         ldx     #$FF
         txs
+.if TESTBOOT
         lda     #'1'
         jsr     DEBUG_EMIT
+.endif
         jsr     FORTH_INIT
+.if TESTBOOT
+        ; CI build (-D TESTBOOT=1): run the 45-test boot self-test.
+        ; On PASS, st_pp_done wipes the console, draws the logo band
+        ; and prints the banner; a FAIL halts at boot_fail.
         lda     #'2'
         jsr     DEBUG_EMIT
         jsr     SELF_TEST
@@ -323,11 +341,18 @@ entry:
         bne     boot_fail             ; self-test failed: stop here
         ; st_pp_done (SELF_TEST's PASS path) already wiped the console,
         ; drew the logo band and printed the startup banner.
+.else
+        ; Production build (-D TESTBOOT=0): no self-test. FORTH_INIT
+        ; left DP/LAST/stacks/tasks at boot state, so run the clean
+        ; video startup (console clear + logo + banner) and go.
+        jsr     STARTUP_VIDEO
+.endif
 main_loop:
         jsr     PROMPT
         jsr     READ_LINE
         jsr     EXEC_LINE
         jmp     main_loop
+.if TESTBOOT
 boot_fail:
         ; one console line so a failed boot is visible on the video
         ; console -- the debug-port FAIL banner never reaches it, and
@@ -343,6 +368,7 @@ bf_cr:
         lda     #13
         jsr     WriteCharacter
 halt:   jmp     halt
+.endif
 
 ;***************************************************************
 ; FORTH_INIT
@@ -789,6 +815,9 @@ DEBUG_EMIT:                         ; A -> debug port
         pla
         rts
 
+; Debug-port hex dump helpers -- called only by the boot self-test,
+; so they are assembled out of the production image (CI builds only).
+.if TESTBOOT
 DEBUG_HEX:                          ; A -> debug port as two hex digits
         pha
         lsr     A
@@ -813,6 +842,7 @@ dbg_hex_char:                        ; A = nibble 0-15 -> hex char (clobbers A)
 dbg_hex_digit:
         adc     #'0'
         rts
+.endif
 
 ; PDEC16: SV = unsigned 16-bit value -> print it decimal on the video
 ; console (native rts-style; the threaded W_UDOT prints in BASE and
@@ -857,13 +887,14 @@ pdec_ploop:
         bpl     pdec_ploop
         rts
 
-; BANNER: startup message on the video console, printed by st_pp_done
-; (SELF_TEST's PASS path) right after the logo and the cursor park:
+; BANNER: startup message on the video console, printed by STARTUP_VIDEO
+; right after the logo and the cursor park:
 ;   NEO6502 FORTH  (65C02 DTC + MULTITASKING)
-;   45/45 TESTS OK -- N BYTES FREE -- TYPE WORDS
-;   (blank line, so the > prompt starts neatly underneath)
+;   [45/45 TESTS OK -- ]N BYTES FREE -- TYPE WORDS
+;   (the "45/45 TESTS OK -- " prefix appears only in the CI build,
+;   -D TESTBOOT=1; the blank line lets the > prompt start neatly)
 ; N = EDTXTBASE - DP: the runtime dictionary's growth room below the
-; $4000 editor text store (LOAD enforces the same bound).
+; $8000 editor text store (LOAD enforces the same bound).
 BANNER:
         ldx     #0
 bn_l1:
@@ -876,12 +907,14 @@ bn_c1:
         lda     #13
         jsr     WriteCharacter
         ldx     #0
-bn_l2:
+.if TESTBOOT
+bn_l2:                            ; "45/45 TESTS OK -- " prefix (CI only)
         lda     BNR2_MSG,X
         beq     bn_num
         jsr     WriteCharacter
         inx
         jmp     bn_l2
+.endif
 bn_num:
         sec
         lda     #<EDTXTBASE
@@ -904,6 +937,24 @@ bn_cr:
         lda     #13                     ; blank line
         jsr     WriteCharacter
         rts
+
+; console banner strings (BANNER) and the editor's status-bar text
+; (group 13 reads [len][chars]) -- kept next to their users so the
+; production image carries no self-test data. ASCII 32-127 only.
+BNR1_MSG:
+        .text "NEO6502 FORTH  (65C02 DTC + MULTITASKING)"
+        .byte 0
+.if TESTBOOT
+BNR2_MSG:
+        .text "45/45 TESTS OK -- "
+        .byte 0
+.endif
+BNR3_MSG:
+        .text " BYTES FREE -- TYPE WORDS"
+        .byte 0
+EDSTATBUF:
+        .text "FORTH EDITOR -- ESC RUNS"
+        .byte 0
 
 ;***************************************************************
 ; Numeric: UDMOD, number output, base control
@@ -1099,9 +1150,13 @@ find_nf:
         sta     FNDOK
         rts
 
+; WORDS_BUILD is called only by the boot self-test (the production
+; WORDS = W_WORDS streams straight to the console), so it is
+; assembled out of the production image (CI builds only).
+.if TESTBOOT
 ;***************************************************************
 ; WORDS_BUILD -- build the string " NAME1 NAME2 ... NAMEn"
-; (newest first, one space before each name) at WBSDAT ($4000
+; (newest first, one space before each name) at WBSDAT ($A000
 ; scratch), with the 16-bit length left at WBCNT. Walks the
 ; header link chain from LAST back to the first header (link ==
 ; 0). Header: [link:2][len:1][name][cfa:2]; len bits 0-5 = name
@@ -1175,6 +1230,7 @@ wb_b1:
         inc     WBCNTH
 wb_b2:
         rts
+.endif
 
 ;***************************************************************
 ; WORDS ( -- )  print every dictionary name, newest first,
@@ -2735,6 +2791,13 @@ PROMPT:
         rts
 
 ;***************************************************************
+; ST_SET / COPYNAM / ST_EDSET: string-copy helpers called only by
+; the boot self-test (ST_SET fills the TIB, COPYNAM fills NAMBUF,
+; ST_EDSET fills EDLINEBUF), so they are assembled out of the
+; production image (CI builds only).
+;***************************************************************
+.if TESTBOOT
+;***************************************************************
 ; ST_SET: copy a NUL-terminated string at (SCRPTL/SCRPTH) into the
 ; TIB as a length-prefixed line; set INOFF to skip the prompt.
 ;***************************************************************
@@ -2802,6 +2865,7 @@ sed_copy:
         jmp     sed_copy
 sed_done:
         rts
+.endif
 
 ;***************************************************************
 ; File I/O (API group 3).
@@ -2963,14 +3027,14 @@ load_readhdr:
         bcs     load_range_ok             ; R3: header DP >= DICT_END
         bra     load_close                ; DP below dictionary: junk file
 load_range_ok:
-        ; R3: DP must not pass EDTXTBASE ($4000) -- the runtime
+        ; R3: DP must not pass EDTXTBASE ($8000) -- the runtime
         ; dictionary may not grow into the editor text store.
         lda     HDRBUF+1
         cmp     #>EDTXTBASE
-        bcc     load_last_ok              ; DP < $4000: fine
-        bne     load_close                ; DP > $4000: overlaps store
+        bcc     load_last_ok              ; DP < $8000: fine
+        bne     load_close                ; DP > $8000: overlaps store
         lda     HDRBUF+0
-        bne     load_close                ; DP > $4000 (hi == $40)
+        bne     load_close                ; DP > $8000 (hi == $80)
 load_last_ok:
         ; R3: LAST must point strictly below DP (the last header
         ; always ends before the dictionary end).
@@ -4150,6 +4214,13 @@ SETPRIO .macro val
 .endm
 
 ;***************************************************************
+; Boot self-test -- CI builds only (-D TESTBOOT=1). Everything
+; between the .if below and its .endif (SELF_TEST, its helpers and
+; the test data) is assembled OUT of the production image
+; (-D TESTBOOT=0), which boots straight to STARTUP_VIDEO + REPL.
+;***************************************************************
+.if TESTBOOT
+;***************************************************************
 ; SELF_TEST: verify the stack engine, FIND, NUMBER, a pre-built
 ; colon body, the compiler (: ;), and control flow. Results are
 ; reported on the debug port as "FORTH SELF-TEST: PASS" or FAIL.
@@ -4813,7 +4884,7 @@ st_t18done:
         jsr     EXEC_LINE                 ; LOAD forthbad (junk #1)
         jsr     st_t19_check
         bne     st_t19nf
-        ; junk header #2: DP = $4001 (into the editor store)
+        ; junk header #2: DP = $8001 (into the editor store)
         lda     #<TS_badhdr2
         sta     SVL
         lda     #>TS_badhdr2
@@ -5361,9 +5432,9 @@ st_t35done:
         ; splice still removes a task that is not the head. ---
         lda     #36
         sta     CURTEST
-        ; a) fake TCB on page $3F (free RAM: above the image and
-        ; the runtime dictionary, below the $4000 editor store),
-        ; NEXT = 0; CUR = fake with MAIN's low byte
+        ; a) fake TCB on page $3F (free RAM: above the image and the
+        ; runtime dictionary's extent at this point; the editor store
+        ; now starts at $8000), NEXT = 0; CUR = fake with MAIN's low byte
         lda     #<MAIN_TCB
         sta     SCR1                    ; lo byte: shared with the fake
         lda     #$3F
@@ -5484,10 +5555,10 @@ st_t37done:
         ; carry, never adding EDCNT+1), so for counts >= 256 the end
         ; pointers landed 256 bytes short and the backwards copy moved
         ; the wrong block. Move 261 ($0105) bytes from $4800 to $4A00
-        ; (scratch above the $4400 WORDS_BUILD list zone: by now the
-        ; runtime dictionary's headers reach past $4000, so the old
-        ; $4000/$4200 region would have overwritten them; the editor
-        ; store itself is unused after T12/T19) and verify the moved
+        ; (scratch clear of the runtime dictionary's peak: by now the
+        ; self-test's headers reach ~$42xx, so the old $4000/$4200
+        ; region would have overwritten them; the editor store lives at
+        ; $8000 and is unused after T12/T19) and verify the moved
         ; block + restored pointers. ---
         lda     #38
         sta     CURTEST
@@ -5964,7 +6035,7 @@ st_t45done:
 
         ; --- report ---
         lda     TESTFAIL
-        bne     st_report_fail
+        bne     st_rf            ; failures: tramp below (short branch)
         ; print "FORTH SELF-TEST: PASS"
         ldx     #0
 st_pp:
@@ -5973,6 +6044,8 @@ st_pp:
         jsr     DEBUG_EMIT
         inx
         jmp     st_pp
+st_rf:                             ; tramp: st_report_fail is out of branch
+        jmp     st_report_fail   ; range now STARTUP_VIDEO sits between
 st_pp_done:
         ; --- REPL cleanup: put the dictionary and the scheduler back
         ; into boot state so interactive mode starts clean. The
@@ -6010,6 +6083,18 @@ st_pp_done:
         sta     RSPL
         lda     #>RETBASE
         sta     RSPH
+        jsr     STARTUP_VIDEO
+        rts
+.endif
+
+;***************************************************************
+; STARTUP_VIDEO -- clean video startup: wipe the console, draw the
+; logo band, reset the colours, park the cursor below the logo and
+; print the banner. Called by the production boot (entry,
+; TESTBOOT=0) and by the test build's st_pp_done (TESTBOOT=1) after
+; the self-test. Plain kernel dispatch + RAM; touches no Forth state.
+;***************************************************************
+STARTUP_VIDEO:
         lda     #FN_CON_CLR
         sta     API_FUNCTION
         lda     #GRP_CONSOLE
@@ -6036,6 +6121,12 @@ st_pp_done:
         jsr     WaitMessage
         jsr     BANNER                  ; two lines + blank line
         rts
+;***************************************************************
+; Self-test helpers, messages and data -- CI builds only, same
+; .if TESTBOOT gate as SELF_TEST above (assembled out of the
+; production image).
+;***************************************************************
+.if TESTBOOT
 st_report_fail:
         ldx     #0
 st_pf:
@@ -6285,9 +6376,9 @@ st_pushv:
         jmp     PUSH
 
 ;***************************************************************
-; Test data and messages (placed BEFORE the dictionary so the
+; Self-test data and messages (placed BEFORE the dictionary so the
 ; runtime dictionary pointer, which grows up from DICT_END, never
-; overwrites them).
+; overwrites them). Banner/editor strings live next to BANNER.
 ;***************************************************************
 PASS_MSG:
         .text "FORTH SELF-TEST: PASS"
@@ -6295,22 +6386,6 @@ PASS_MSG:
 FAIL_MSG:
         .text "FORTH SELF-TEST: FAIL"
         .byte 0
-; console banner strings (BANNER / boot_fail) -- ASCII 32-127 only
-BNR1_MSG:
-        .text "NEO6502 FORTH  (65C02 DTC + MULTITASKING)"
-        .byte 0
-BNR2_MSG:
-        .text "45/45 TESTS OK -- "
-        .byte 0
-BNR3_MSG:
-        .text " BYTES FREE -- TYPE WORDS"
-        .byte 0
-
-; status-bar text shown by the editor (group 13 reads [len][chars])
-EDSTATBUF:
-        .text "FORTH EDITOR -- ESC RUNS"
-        .byte 0
-
 ; inputs for the self-test (NUL-terminated; ST_SET length-prefixes)
 TS_dup:     .text "DUP"
             .byte 0
@@ -6357,7 +6432,7 @@ TS_loadbad: .text "LOAD forthbad"
             .byte 0
 TS_badhdr1: .byte <(DICT_END+$10), >(DICT_END+$10), $FF, $FF
                                        ; DP in range, LAST = $FFFF
-TS_badhdr2: .byte $01, $40, $00, $40   ; DP = $4001, LAST = $4000
+TS_badhdr2: .byte $01, $80, $00, $80   ; DP = $8001, LAST = $8000
 TS_badbody: .fill 16, $A5              ; junk #1 body (16 bytes)
 TS_42:      .text "42"
             .byte 0
@@ -6557,6 +6632,7 @@ T9LOOP:
         .word TSTVAR                ; push &TSTVAR
         .word W_FETCH                ; @ -> TOS = TSTVAR
         .word W_EXIT
+.endif
 
 ;***************************************************************
 ; Phase 9: static colon definitions (permanent words). Each CFA

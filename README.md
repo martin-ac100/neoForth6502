@@ -9,7 +9,7 @@ Neo6502 kernel exclusively through its documented API ports (`$FF00`–`$FF04`).
 Everything lives in a single source file — `forth/forth.asm` (~6,400 lines):
 dictionary, compiler, interpreter, screen-editor integration, file I/O,
 graphics/sprite/sound primitives, cooperative multitasking, and a 45-test
-headless boot self-test.
+headless boot self-test (CI build only — see *Self-test*).
 
 ## Repository layout
 
@@ -33,11 +33,15 @@ cd forth
 ./make_hw.sh  # real hardware: wrap the image for the Neo6502/Neo6502PC
 ```
 
-`test.sh` assembles with symbols (`--labels forth.lbl --vice-labels
+`test.sh` assembles with `-D TESTBOOT=1` (the 45-test boot self-test is
+compiled in and run) and symbols (`--labels forth.lbl --vice-labels
 --map forth.map`), boots the image cold at `$0800` with dummy SDL drivers and
 a fresh temporary storage directory, and requires exit code 124 (the machine
 is still running at timeout — i.e. it reached the interactive loop) together
 with the `FORTH SELF-TEST: PASS` banner on stderr. Any other outcome fails.
+The production builds (`run.sh`, `make_hw.sh`) assemble with `-D TESTBOOT=0`,
+which assembles the self-test out of the image entirely (it boots straight
+to logo + banner + REPL).
 
 Manual headless run (the shape `test.sh` uses):
 
@@ -73,15 +77,15 @@ cd forth
 
 It assembles the raw image exactly like `run.sh`, wraps it with `mkneo.py`
 (execute address `$0800`), and — since the emulator parses `.neo` containers
-itself — boots the *container* headlessly and requires the same `PASS` banner
-as `test.sh` (skip the check with `SKIP_HW_VERIFY=1`).
+itself — boots the *container* headlessly and verifies it reaches the
+interactive REPL (skip the check with `SKIP_HW_VERIFY=1`).
 
 Then on the machine:
 
 - **Manual load** — copy `FORTHBOOT.neo` to the storage root (FAT32 USB key
   or SD card), power on, and at the NeoBASIC prompt type
   `load "FORTHBOOT.NEO"`. The kernel loads the block to `$0800` and jumps to
-  the execute address; the self-test runs and you get the `>` prompt. This
+  the execute address; the video startup runs and you get the `>` prompt. This
   is the same path CP/M-65 and the other `.neo` software in the wiki use.
 - **Boot straight into Forth** — copy `FORTHBOOT.neo` to the storage root
   as **`autostart.bas`**. The autostart loader dispatches on file *content*
@@ -107,13 +111,17 @@ block letters running red → orange → yellow → green → cyan, two accent
 stripes), and below it the banner:
 
     NEO6502 FORTH  (65C02 DTC + MULTITASKING)
-    45/45 TESTS OK -- N BYTES FREE -- TYPE WORDS
+    N BYTES FREE -- TYPE WORDS
 
 followed by a blank line, so the `> ` prompt starts neatly underneath
-(N is the dictionary's growth room below the `$4000` editor text store).
-The 45-test self-test itself is silent on the video console: its report
-(including the `PASS` banner) goes only to the kernel debug port — the
-serial line on hardware, stderr in the emulator. If the self-test fails,
+(N is the dictionary's growth room below the `$8000` editor text store —
+24,071 bytes at boot). The production build (`run.sh`/`make_hw.sh`,
+`-D TESTBOOT=0`) goes straight from init to this: no self-test at boot.
+The 45-test self-test runs only in the CI build (`test.sh`,
+`-D TESTBOOT=1`); there its report (including the `PASS` banner) goes only
+to the kernel debug port — the serial line on hardware, stderr in the
+emulator — never to the video console, and the banner's second line gains
+a `45/45 TESTS OK -- ` prefix. In the test build, if the self-test fails,
 the console shows `FORTH SELF-TEST: FAIL` instead of the logo and the
 machine halts, so a missing logo is itself the failure signal. (The
 emulator also prints its own file/editor traces — `FIS*`/`ED:` lines — to
@@ -126,18 +134,22 @@ on the screen.)
 ```
 entry ($0800):  sei / cld / SP = $FF
            →  FORTH_INIT     stacks, DP, BASE, scheduler boot state
-           →  SELF_TEST      45 tests, results on the debug port; on PASS
-           │                 DP/LAST and FIRST_TASK/CUR_TASK are reset to
-           │                 boot state so the REPL starts clean
-           →  TESTFAIL == 0? → video startup: stacks reset, console
-           │                 cleared, DRAW_LOGO (table-driven renderer
-           │                 over the LOGO_DATA bytecode table), then
-           │                 the banner: "NEO6502 FORTH ..." /
-           │                 "45/45 TESTS OK -- N BYTES FREE -- TYPE
-           │                 WORDS" (N = $4000 - HERE)
-           │                 → main_loop (PROMPT / READ_LINE / EXEC_LINE)
-                             → otherwise: "FORTH SELF-TEST: FAIL" on the
-                               console, then halt (test.sh sees no PASS)
+           →  TESTBOOT?      CI build (-D TESTBOOT=1) only — the
+           │                 production build (-D TESTBOOT=0) skips
+           │                 straight to the video startup:
+           │                 SELF_TEST — 45 tests, results on the
+           │                 debug port; on PASS DP/LAST and
+           │                 FIRST_TASK/CUR_TASK are reset to boot
+           │                 state so the REPL starts clean; on FAIL:
+           │                 "FORTH SELF-TEST: FAIL" on the console,
+           │                 then halt (test.sh sees no PASS)
+           →  video startup: stacks reset, console cleared, DRAW_LOGO
+                       (table-driven renderer over the LOGO_DATA
+                       bytecode table), then the banner:
+                       "NEO6502 FORTH ..." / "N BYTES FREE -- TYPE
+                       WORDS" (N = $8000 - HERE; the TESTBOOT build
+                       prefixes "45/45 TESTS OK -- ")
+                       → main_loop (PROMPT / READ_LINE / EXEC_LINE)
 ```
 
 ## Architecture
@@ -203,10 +215,11 @@ code-field address (CFA) points at its body, and bodies are threaded code.
 | `$0300`–`$0311` | absolutes: `LAST`/`DP`/FIND results/`ERRFLG`/`TESTFAIL` + test stashes `T33A`/`T33B` |
 | `$0400`–`$04FF` | editor line scratch (`EDLINEBUF`) |
 | `$0500`–`$05FF` | text input buffer (TIB) |
-| `$0600`–`$06FF` | file-I/O + editor scratch (save header `HDRBUF`, editor state); `$0640`– free (the old `WRDBUF` is gone — `WORDS` streams, and the test list is built at `$4000` through a 16-bit pointer) |
+| `$0600`–`$06FF` | file-I/O + editor scratch (save header `HDRBUF`, editor state); `$0640`– free (the old `WRDBUF` is gone — `WORDS` streams, and the test list is built at `$A000` through a 16-bit pointer) |
 | `$0800`– | code, then the static dictionary; `DICT_END` just past the last header |
-| `$0800`+DP↑ | runtime dictionary (`HERE`/`ALLOT`, `VARIABLE`, colon bodies, task TCBs) |
-| `$4000`– | editor text store (grows up; keep clear of the dictionary) |
+| `$0800`+DP↑ | runtime dictionary (`HERE`/`ALLOT`, `VARIABLE`, colon bodies, task TCBs) — grows up to `$8000` (24,071 B of room) |
+| `$8000`– | editor text store (grows up; keep clear of the dictionary) |
+| `$A000` | `WBSDAT` — WORDS_BUILD self-test list (~800 B, test build only) |
 | `$BFF0`↓ | data stack (`DATASTK`, grows down) |
 
 Zero page: TOS mirrored at `$00/$01`, DSP `$02/$03`, SV `$04/$05`,
@@ -264,7 +277,7 @@ reentrancy concerns.
   (self-test, editor) is transparent to the scheduler. It is deliberately
   *not* at the spec's suggested `$0700`: historically `WORDS`' `WRDBUF` at
   `$0640` grew into that region (that buffer is gone now — `WORDS` streams
-  straight to the console and the self-test's list is built at `$4000`
+  straight to the console and the self-test's list is built at `$A000`
   through a 16-bit pointer — but `MAIN_TCB` stays put).
 - **The REPL yields**: `READ_LINE` runs a cooperative colon-definition line
   reader (`RDLDEF`) that polls `KEY?` and `PAUSE`s while no key is pending,
@@ -311,7 +324,10 @@ self-test covers the handshake and the store operations directly.
 
 ## Self-test
 
-45 tests run headlessly at boot and report on the debug port
+The 45 tests run at boot **only in the CI build** (`test.sh`,
+`-D TESTBOOT=1`); the production build (`run.sh`/`make_hw.sh`,
+`-D TESTBOOT=0`) skips them and boots straight to the REPL. In the test
+build they run headlessly and report on the debug port
 (`FORTH SELF-TEST: PASS` / `FAIL` + the failing numbers in hex). Coverage:
 arithmetic and stack ops; colon compilation and control flow (`IF`/`BEGIN`/
 `DO`); `DOVAR`/`VARIABLE` store-fetch; `NUMBER` edge cases; `WORD` parsing
@@ -352,11 +368,11 @@ Hard-won lessons are encoded in the test suite itself:
   A and pushed the stale `SV` (the typed char) as the "flag", which ended
   the cooperative line reader on the first keystroke (T44 catches it).
 - Self-test scratch must stay clear of the runtime dictionary's *transient*
-  peak: T21–T43's own words push `DP`/`LAST` past `$4000` mid-run (before
-  `st_pp_done` resets them), so T38's move region and T39's `WORDS_BUILD`
-  list (`WBSDAT`) live at `$4800`/`$4400` — a `$4000`-based list or zero
-  region silently overwrote live headers and every later `FIND` failed
-  (T39–T43, found by dumping `LAST` and its header at the fail site).
+  peak: T21–T43's own words push `DP`/`LAST` well past the static dictionary
+  mid-run (before `st_pp_done` resets them), so T38's move region and T39's
+  `WORDS_BUILD` list (`WBSDAT`) live at `$4800`/`$A000` — a low scratch region
+  overlapping live headers silently overwrote them and every later `FIND`
+  failed (T39–T43, found by dumping `LAST` and its header at the fail site).
 - Every regression test is proven to *fail* on the known-buggy build before
   being trusted (e.g. swapping back a buggy `W_TYPE` hangs T37; a
   low-byte-only head compare fails T36; an 8-bit-wrapping list builder
