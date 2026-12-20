@@ -230,6 +230,21 @@ FN_GFX_PIXEL  = $05                         ; 5,5 draw pixel  x y
 FN_GFX_COLOR  = $40                         ; 5,64 set draw colour (param0)
 
 ;---------------------------------------------------------------;
+; Sprite API (group 6). SPRUpdate params (sprites.cpp):           ;
+;  +0=id  +1/+2=x  +3/+4=y  +5=image  +6=flip  +7=anchor.        ;
+; A value of $80 (x/y: $8080) means "do not update". NOTE: a      ;
+; real image id is resolved against gfxObjectMemory, which is     ;
+; empty unless a graphics file is loaded to $FFFF (FIO 3,2) --    ;
+; then SPRUpdate returns error 2. On a bare emulator only the     ;
+; $80 no-update sentinel is valid for SPR-SET.                    ;
+;---------------------------------------------------------------;
+GRP_SPRITES   = $06
+FN_SPR_RESET  = $01                         ; 6,1 reset all sprites
+FN_SPR_SET    = $02                         ; 6,2 set/update one sprite
+FN_SPR_HIDE   = $03                         ; 6,3 hide one sprite
+FN_SPR_HIT    = $04                         ; 6,4 collision -> param0 flag
+
+;---------------------------------------------------------------;
 ; Editor memory                                                   ;
 ;---------------------------------------------------------------;
 EDTXTBASE = $4000                          ; text store: lines 1..N,
@@ -3557,6 +3572,93 @@ W_ELLIPSE:
         jsr     GFX_TRIGGER
         jmp     NEXT
 
+;***************************************************************
+; Phase 7: sprite primitives (kernel API group 6).
+;
+; SPR_TRIGGER is identical in shape to GFX_TRIGGER (params first,
+; FUNCTION, COMMAND last, WaitMessage). SPR-SET only ever drives a
+; real image when a graphics object set is loaded (see the group-6
+; note above); the self-test therefore uses the $80 no-update
+; sentinel for the image byte, which is valid on a bare emulator.
+;***************************************************************
+
+; SPR_TRIGGER: A = function number; API_PARAMS must already be set.
+SPR_TRIGGER:
+        sta     API_FUNCTION
+        lda     #GRP_SPRITES
+        sta     API_COMMAND               ; command last: triggers dispatch
+        jsr     WaitMessage
+        rts
+
+; SPR-RESET ( -- ): reset the whole sprite system (6,1).
+W_SPR_RESET:
+        lda     #FN_SPR_RESET
+        jsr     SPR_TRIGGER
+        jmp     NEXT
+
+; SPR-SET ( id x y img flip -- ): set/update sprite id at (x, y)
+; with image id img and flip bits flip (6,2). anchor is left
+; untouched ($80 = no update). x/y/img/flip follow the kernel's
+; $80/$8080 "no update" sentinels. Pops 5 cells: flip, img, y(16),
+; x(16), id. After each POP the next argument is in TOS, so the
+; 16-bit x/y and the byte id/img/flip are read from TOSL/TOSH.
+W_SPR_SET:
+        jsr     POP                     ; SV = flip, TOS = img
+        lda     SVL
+        sta     API_PARAMS+6            ; flip
+        jsr     POP                     ; SV = img, TOS = y
+        lda     SVL
+        sta     API_PARAMS+5            ; image
+        lda     TOSL                    ; y low  (TOS)
+        sta     API_PARAMS+3
+        lda     TOSH                    ; y high (TOS)
+        sta     API_PARAMS+4
+        jsr     POP                     ; SV = y, TOS = x
+        lda     TOSL                    ; x low  (TOS)
+        sta     API_PARAMS+1
+        lda     TOSH                    ; x high (TOS)
+        sta     API_PARAMS+2
+        jsr     POP                     ; SV = x, TOS = id
+        lda     TOSL                    ; id (TOS)
+        sta     API_PARAMS+0
+        jsr     POP                     ; remove id
+        lda     #$80
+        sta     API_PARAMS+7            ; anchor: no update
+        lda     #FN_SPR_SET
+        jsr     SPR_TRIGGER
+        jmp     NEXT
+
+; SPR-HIDE ( id -- ): hide sprite id (6,3).
+W_SPR_HIDE:
+        jsr     POP                     ; SV = id
+        lda     SVL
+        sta     API_PARAMS+0
+        lda     #FN_SPR_HIDE
+        jsr     SPR_TRIGGER
+        jmp     NEXT
+
+; SPR-HIT ( id1 id2 dist -- flag ): collision test (6,4). The kernel
+; writes the non-zero-if-hit flag back into param0; push it. dist is
+; 8-bit (compared squared against the centre distance).
+W_SPR_HIT:
+        jsr     POP                     ; SV = dist, TOS = id2
+        lda     SVL
+        sta     API_PARAMS+2            ; distance
+        jsr     POP                     ; SV = id2, TOS = id1
+        lda     SVL
+        sta     API_PARAMS+1            ; id2
+        lda     TOSL                    ; id1 (TOS)
+        sta     API_PARAMS+0
+        jsr     POP                     ; remove id1
+        lda     #FN_SPR_HIT
+        jsr     SPR_TRIGGER
+        lda     API_PARAMS+0            ; flag (kernel wrote it back)
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH
+        jmp     NEXT
+
 ; Phase-5 test-only stashes (page 3, free above TESTFAIL=$030D).
 ; Survive EXEC_LINE (which clobbers SCR1-SCR4 and NAMBUF).
 T33A    = $030E                         ; T33: SEM data-cell address
@@ -5166,6 +5268,67 @@ st_t39done:
 st_t40fail:
         jsr     st_fail
 st_t40done:
+        ; --- T41: sprite primitives (API group 6). Sentinel 77 below
+        ; everything; SPR-RESET / SPR-SET / SPR-HIT / SPR-HIDE must all
+        ; leave API_ERROR == 0 and 77 on TOS. On a bare emulator
+        ; gfxObjectMemory is EMPTY, so SPR-SET with a real image id
+        ; returns error 2 -- the test therefore passes the $80 (decimal
+        ; 128) "no update" image sentinel, which is valid and still
+        ; moves the sprite (the zero-size draw is a safe no-op). To keep
+        ; the test from being vacuous it reads the sprite position back
+        ; (6,5) and checks it really landed at (100, 80): that catches a
+        ; swapped x/y or wrong param offset, which an error-only check
+        ; would miss. SPR-HIT returns 0 (sprite 1 was never shown). ---
+        lda     #41
+        sta     CURTEST
+        lda     #77
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH                    ; TOS = 77 (sentinel)
+        STLINE  TS_t41reset             ; SPR-RESET
+        lda     API_ERROR
+        FAILJMP st_t41fail
+        STLINE  TS_t41set               ; 0 100 80 128 0 SPR-SET
+        lda     API_ERROR
+        FAILJMP st_t41fail
+        ; read sprite 0 back: 6,5 with param0 = 0 -> xc/yc in param1..4
+        stz     API_PARAMS+0
+        lda     #5
+        sta     API_FUNCTION
+        lda     #GRP_SPRITES
+        sta     API_COMMAND
+        jsr     WaitMessage
+        lda     API_ERROR
+        FAILJMP st_t41fail
+        lda     API_PARAMS+1
+        cmp     #100                    ; x low
+        FAILJMP st_t41fail
+        lda     API_PARAMS+2
+        FAILJMP st_t41fail              ; x high = 0
+        lda     API_PARAMS+3
+        cmp     #80                     ; y low
+        FAILJMP st_t41fail
+        lda     API_PARAMS+4
+        FAILJMP st_t41fail              ; y high = 0
+        STLINE  TS_t41hit               ; 0 1 8 SPR-HIT (flag -> stack)
+        lda     API_ERROR
+        FAILJMP st_t41fail
+        XCALL W_DROP                    ; drop the hit flag
+        STLINE  TS_t41hide              ; 0 SPR-HIDE
+        lda     API_ERROR
+        FAILJMP st_t41fail
+        ; the sentinel must still be on TOS
+        lda     TOSL
+        cmp     #77
+        FAILJMP st_t41fail
+        lda     TOSH
+        FAILJMP st_t41fail
+        XCALL W_DROP
+        bra     st_t41done
+st_t41fail:
+        jsr     st_fail
+st_t41done:
 
         ; --- report ---
         lda     TESTFAIL
@@ -5438,12 +5601,13 @@ TS_words:   .text "WORDS"
 ; T17: exact expected WORDS output (newest first, one leading
 ; space per name, then NUL). Must mirror the DEFW chain below.
 TS_words_exp:
-            .text " ELLIPSE RECT LINE PLOT COLOR CLS MS PAUSE"
-            .text " ADD_TASK CREATE_TASK I R> >R VARIABLE ALLOT"
-            .text " HERE ' MS? WORDS EDIT LOAD SAVE LOOP DO UNTIL"
-            .text " BEGIN THEN ELSE IF ; : BASE! DEC HEX U. ."
-            .text " TYPE KEY SPACE CR EMIT C! C@ ! @ NIP OVER"
-            .text " SWAP DROP DUP U< = * NEGATE - +"
+            .text " SPR-HIT SPR-HIDE SPR-SET SPR-RESET ELLIPSE"
+            .text " RECT LINE PLOT COLOR CLS MS PAUSE ADD_TASK"
+            .text " CREATE_TASK I R> >R VARIABLE ALLOT HERE ' MS?"
+            .text " WORDS EDIT LOAD SAVE LOOP DO UNTIL BEGIN THEN"
+            .text " ELSE IF ; : BASE! DEC HEX U. . TYPE KEY SPACE"
+            .text " CR EMIT C! C@ ! @ NIP OVER SWAP DROP DUP U<"
+            .text " = * NEGATE - +"
             .byte 0
 ; T18: 70-char word ("0123456789" x 7). With the R1 fix WORD must
 ; cap the NAMBUF count at 63 and never touch zero page above $9F.
@@ -5588,6 +5752,14 @@ TS_t40ell:   .text "30 30 60 60 ELLIPSE"
             .byte 0
 TS_t40cls:   .text "CLS"
             .byte 0
+TS_t41reset: .text "SPR-RESET"
+            .byte 0
+TS_t41set:   .text "0 100 80 128 0 SPR-SET"
+            .byte 0
+TS_t41hit:   .text "0 1 8 SPR-HIT"
+            .byte 0
+TS_t41hide:  .text "0 SPR-HIDE"
+            .byte 0
 
 ; editor self-test (T12) line contents, copied into EDLINEBUF
 TS_edAB:    .text "AB"
@@ -5724,8 +5896,12 @@ H_PLOT:    DEFW H_COLOR,       4,        W_PLOT,       "PLOT"
 H_LINE:    DEFW H_PLOT,        4,        W_LINE,       "LINE"
 H_RECT:    DEFW H_LINE,        4,        W_RECT,       "RECT"
 H_ELLIPSE: DEFW H_RECT,        7,        W_ELLIPSE,    "ELLIPSE"
+H_SPRRESET: DEFW H_ELLIPSE,    9,        W_SPR_RESET,  "SPR-RESET"
+H_SPRSET:  DEFW H_SPRRESET,    7,        W_SPR_SET,    "SPR-SET"
+H_SPRHIDE: DEFW H_SPRSET,      8,        W_SPR_HIDE,   "SPR-HIDE"
+H_SPRHIT:  DEFW H_SPRHIDE,     7,        W_SPR_HIT,    "SPR-HIT"
 
-LAST_WORD = H_ELLIPSE
+LAST_WORD = H_SPRHIT
 DICT_END  = *
 
 ;***************************************************************
