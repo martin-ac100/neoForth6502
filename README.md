@@ -8,7 +8,7 @@ Neo6502 kernel exclusively through its documented API ports (`$FF00`–`$FF04`).
 
 Everything lives in a single source file — `forth/forth.asm` (~6,400 lines):
 dictionary, compiler, interpreter, screen-editor integration, file I/O,
-graphics/sprite/sound primitives, cooperative multitasking, and a 44-test
+graphics/sprite/sound primitives, cooperative multitasking, and a 45-test
 headless boot self-test.
 
 ## Repository layout
@@ -100,29 +100,41 @@ directory; FAT is case-insensitive on real hardware (unlike the Linux
 emulator build).
 
 What you see on screen at boot: the firmware's boot screen and the BASIC
-prompt, then — after `load "FORTHBOOT.NEO"` — exactly one line from Forth:
-`Forth started OK - free memory: N bytes` (N is the dictionary's growth room
-below the `$4000` editor text store), followed by the `> ` prompt. The
-44-test self-test is silent on the video console: its report (including the
-`PASS` banner) goes only to the kernel debug port — the serial line on
-hardware, stderr in the emulator. If the self-test fails, the console shows
-`FORTH SELF-TEST: FAIL` instead of the OK line and the machine halts, so a
-missing OK line is itself the failure signal. (The emulator also prints its
-own file/editor traces — `FIS*`/`ED:` lines — to the terminal during the
-self-test; that is emulator-side noise, not Forth output, and on hardware
-it lands on the Pico's USB serial console, never on the screen.)
+prompt, then — after `load "FORTHBOOT.NEO"` — a short video startup from
+Forth: the console is wiped, a logo band is drawn across the top of the
+320×240 screen (cyan-framed emblem with three stacked bars, `FORTH` in
+block letters running red → orange → yellow → green → cyan, two accent
+stripes), and below it the banner:
+
+    NEO6502 FORTH  (65C02 DTC + MULTITASKING)
+    45/45 TESTS OK -- N BYTES FREE -- TYPE WORDS
+
+followed by a blank line, so the `> ` prompt starts neatly underneath
+(N is the dictionary's growth room below the `$4000` editor text store).
+The 45-test self-test itself is silent on the video console: its report
+(including the `PASS` banner) goes only to the kernel debug port — the
+serial line on hardware, stderr in the emulator. If the self-test fails,
+the console shows `FORTH SELF-TEST: FAIL` instead of the logo and the
+machine halts, so a missing logo is itself the failure signal. (The
+emulator also prints its own file/editor traces — `FIS*`/`ED:` lines — to
+the terminal during the self-test; that is emulator-side noise, not Forth
+output, and on hardware it lands on the Pico's USB serial console, never
+on the screen.)
 
 ## Boot flow
 
 ```
 entry ($0800):  sei / cld / SP = $FF
            →  FORTH_INIT     stacks, DP, BASE, scheduler boot state
-           →  SELF_TEST      44 tests, results on the debug port; on PASS
+           →  SELF_TEST      45 tests, results on the debug port; on PASS
            │                 DP/LAST and FIRST_TASK/CUR_TASK are reset to
            │                 boot state so the REPL starts clean
-           →  TESTFAIL == 0? → BANNER   one video-console line:
-           │                 "Forth started OK - free memory: N bytes"
-           │                 (N = $4000 - HERE, the dictionary's growth room)
+           →  TESTFAIL == 0? → video startup: stacks reset, console
+           │                 cleared, DRAW_LOGO (table-driven renderer
+           │                 over the LOGO_DATA bytecode table), then
+           │                 the banner: "NEO6502 FORTH ..." /
+           │                 "45/45 TESTS OK -- N BYTES FREE -- TYPE
+           │                 WORDS" (N = $4000 - HERE)
            │                 → main_loop (PROMPT / READ_LINE / EXEC_LINE)
                              → otherwise: "FORTH SELF-TEST: FAIL" on the
                                console, then halt (test.sh sees no PASS)
@@ -299,7 +311,7 @@ self-test covers the handshake and the store operations directly.
 
 ## Self-test
 
-44 tests run headlessly at boot and report on the debug port
+45 tests run headlessly at boot and report on the debug port
 (`FORTH SELF-TEST: PASS` / `FAIL` + the failing numbers in hex). Coverage:
 arithmetic and stack ops; colon compilation and control flow (`IF`/`BEGIN`/
 `DO`); `DOVAR`/`VARIABLE` store-fetch; `NUMBER` edge cases; `WORD` parsing
@@ -318,6 +330,11 @@ while the MAIN task waits in the cooperative `KEY?`/`PAUSE` loop — proving
 MAIN's sentinel survives scheduler suspend/resume through `MAIN_TCB`,
 and T44: the `W_RLCHAR` line-character handler driven directly (append /
 backspace / Enter, the resulting TIB, `TIBLEN`/`INOFF`, sentinel below).
+T45 closes with the startup graphics: `DRAW_LOGO` runs its whole
+`LOGO_DATA` table to completion (`API_ERROR == 0` after every dispatch —
+the kernel clears it on entry and the group-5 draw entries never set it)
+with the sentinel 77 still on the data stack, proving the table-driven
+logo interpreter survives a real dispatch sequence.
 
 Hard-won lessons are encoded in the test suite itself:
 
@@ -334,6 +351,12 @@ Hard-won lessons are encoded in the test suite itself:
 - `PUSH` takes its value from **`SV`, not A** — T44's `W_RLCHAR` first set
   A and pushed the stale `SV` (the typed char) as the "flag", which ended
   the cooperative line reader on the first keystroke (T44 catches it).
+- Self-test scratch must stay clear of the runtime dictionary's *transient*
+  peak: T21–T43's own words push `DP`/`LAST` past `$4000` mid-run (before
+  `st_pp_done` resets them), so T38's move region and T39's `WORDS_BUILD`
+  list (`WBSDAT`) live at `$4800`/`$4400` — a `$4000`-based list or zero
+  region silently overwrote live headers and every later `FIND` failed
+  (T39–T43, found by dumping `LAST` and its header at the fail site).
 - Every regression test is proven to *fail* on the known-buggy build before
   being trusted (e.g. swapping back a buggy `W_TYPE` hangs T37; a
   low-byte-only head compare fails T36; an 8-bit-wrapping list builder

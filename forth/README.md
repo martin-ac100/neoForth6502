@@ -15,14 +15,21 @@ retro-computer, written in 6502 assembly for the emulator in
 and starts the emulator with `path:../storage`, so the boot self-test's
 SAVE/LOAD round-trip and interactive `SAVE`/`LOAD` have a place to work.
 
-On boot the system runs a 44-test self-test (reported on the debug port,
+On boot the system runs a 45-test self-test (reported on the debug port,
 i.e. the emulator's stderr — `FORTH SELF-TEST: PASS`); on PASS the
 dictionary (`DP`/`LAST`) and the scheduler (`FIRST_TASK`/`CUR_TASK`) are
-reset to boot state, then one line goes to the video console —
-`Forth started OK - free memory: N bytes` (N = `$4000 - HERE`, the
-dictionary's growth room below the editor text store) — and it drops into
-the interactive loop with a `> ` prompt. On FAIL the console shows
-`FORTH SELF-TEST: FAIL` instead and the machine halts (the debug-port
+reset to boot state, then the video startup runs: the stacks are reset, the
+console is wiped, a logo band is drawn across the top (`DRAW_LOGO`, a
+table-driven renderer over the static `LOGO_DATA` bytecode table), and the
+banner prints —
+
+    NEO6502 FORTH  (65C02 DTC + MULTITASKING)
+    45/45 TESTS OK -- N BYTES FREE -- TYPE WORDS
+
+(N = `$4000 - HERE`, the dictionary's growth room below the editor text
+store), followed by a blank line so the `> ` prompt starts neatly
+underneath, and it drops into the interactive loop. On FAIL the console
+shows `FORTH SELF-TEST: FAIL` instead and the machine halts (the debug-port
 report is the only place the failing test numbers appear).
 
 ## Words

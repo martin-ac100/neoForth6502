@@ -140,11 +140,19 @@ RETBASE = $0200
 NAMBUFB = $0400
 TIBBASE = $0500
 DATASTK = $BFF0
-WBSDAT  = EDTXTBASE                   ; WORDS_BUILD scratch: the built list
-                                      ; goes to $4000 (roomy, above the
-                                      ; runtime dictionary, and W_EDIT
-                                      ; re-initialises the store on entry,
-                                      ; so borrowing it is safe). The old
+WBSDAT  = $4400                       ; WORDS_BUILD scratch: the built list
+                                      ; goes to $4400 -- NOT to EDTXTBASE:
+                                      ; the self-test's runtime dictionary
+                                      ; (T21-T43's words, variables and task
+                                      ; TCBs) grows past $4000 at its peak,
+                                      ; and a $4000 list would be built over
+                                      ; those very headers while WORDS_BUILD
+                                      ; walks them (LAST itself lands in the
+                                      ; list zone), breaking every later
+                                      ; FIND. $4400 clears the peak (~$42xx)
+                                      ; with room for the ~800-byte list, and
+                                      ; T38's move scratch lives at $4800,
+                                      ; above the list's ~$4720 end. The old
                                       ; WRDBUF at $0640 had an 8-bit index
                                       ; -- the list wrapped/truncated past
                                       ; 255 bytes (WORDS regression, T39).
@@ -218,6 +226,8 @@ EX_INSERTLINE = $05                         ; callback: insert blank at N
 EX_DELETELINE = $06                         ; callback: delete line N
 FN_CON_KEY    = $01                         ; 2,1 non-blocking read key
 FN_CON_CLR    = $0C                         ; 2,12 clear screen (graphics + console)
+FN_CON_POS    = $07                         ; 2,7 set cursor position (x,y chars)
+FN_CON_FB     = $0F                         ; 2,15 set fore/back colour
 
 ;---------------------------------------------------------------;
 ; Graphics API (group 5). Coordinates are 16-bit little-endian in ;
@@ -230,6 +240,7 @@ FN_GFX_RECT   = $03                         ; 5,3 draw rect   x1 y1 x2 y2
 FN_GFX_ELLIPSE= $04                         ; 5,4 draw ellipse x1 y1 x2 y2
 FN_GFX_PIXEL  = $05                         ; 5,5 draw pixel  x y
 FN_GFX_COLOR  = $40                         ; 5,64 set draw colour (param0)
+FN_GFX_SOLID  = $41                         ; 5,65 solid-fill flag (param0)
 
 ;---------------------------------------------------------------;
 ; Sprite API (group 6). SPRUpdate params (sprites.cpp):           ;
@@ -310,7 +321,8 @@ entry:
         jsr     DEBUG_EMIT
         lda     TESTFAIL
         bne     boot_fail             ; self-test failed: stop here
-        jsr     BANNER                ; one console line: started OK + free memory
+        ; st_pp_done (SELF_TEST's PASS path) already wiped the console,
+        ; drew the logo band and printed the startup banner.
 main_loop:
         jsr     PROMPT
         jsr     READ_LINE
@@ -845,19 +857,31 @@ pdec_ploop:
         bpl     pdec_ploop
         rts
 
-; BANNER: the one-line startup message on the video console:
-; "Forth started OK - free memory: N bytes" + CR. N = EDTXTBASE - DP:
-; the runtime dictionary's growth room below the $4000 editor text
-; store (LOAD enforces the same bound). Called only after the self-test
-; passes, so its presence on screen means a correct boot.
+; BANNER: startup message on the video console, printed by st_pp_done
+; (SELF_TEST's PASS path) right after the logo and the cursor park:
+;   NEO6502 FORTH  (65C02 DTC + MULTITASKING)
+;   45/45 TESTS OK -- N BYTES FREE -- TYPE WORDS
+;   (blank line, so the > prompt starts neatly underneath)
+; N = EDTXTBASE - DP: the runtime dictionary's growth room below the
+; $4000 editor text store (LOAD enforces the same bound).
 BANNER:
         ldx     #0
-bn_loop:
-        lda     OK_MSG,X
+bn_l1:
+        lda     BNR1_MSG,X
+        beq     bn_c1
+        jsr     WriteCharacter
+        inx
+        jmp     bn_l1
+bn_c1:
+        lda     #13
+        jsr     WriteCharacter
+        ldx     #0
+bn_l2:
+        lda     BNR2_MSG,X
         beq     bn_num
         jsr     WriteCharacter
         inx
-        jmp     bn_loop
+        jmp     bn_l2
 bn_num:
         sec
         lda     #<EDTXTBASE
@@ -869,13 +893,15 @@ bn_num:
         jsr     PDEC16
         ldx     #0
 bn_suf:
-        lda     BYTES_MSG,X
+        lda     BNR3_MSG,X
         beq     bn_cr
         jsr     WriteCharacter
         inx
         jmp     bn_suf
 bn_cr:
         lda     #13
+        jsr     WriteCharacter
+        lda     #13                     ; blank line
         jsr     WriteCharacter
         rts
 
@@ -3684,6 +3710,75 @@ W_ELLIPSE:
         jmp     NEXT
 
 ;***************************************************************
+; Phase 10: table-driven logo renderer.
+;
+; DRAW_LOGO walks the static LOGO_DATA bytecode table (kept just
+; below MAIN_TCB) and drives the kernel graphics API, one table
+; entry per dispatch:
+;   $01 fg            set draw colour        (5,64)
+;   $02 x1 y1 x2 y2   LINE                   (5,2)
+;   $03 x1 y1 x2 y2   RECT                   (5,3)
+;   $04 x1 y1 x2 y2   ELLIPSE                (5,4)
+;   $05 flag          solid-fill flag        (5,65)
+;   $00               end of table
+; Every coordinate is a single byte (the logo band fits 0..255);
+; the interpreter zero-extends into the 16-bit API_PARAMS slots.
+; Call order per dispatch: params, FUNCTION, COMMAND last, then
+; WaitMessage -- the same contract as GFX_TRIGGER. X walks the
+; table (it must stay under 256 entries), Y holds the opcode.
+; Clobbers A/X/Y; the kernel dispatch itself is native C on both
+; the emulator and the Pico (the 6502 is soft-core), so it cannot
+; disturb the emulated CPU's registers or zero page.
+;***************************************************************
+DRAW_LOGO:
+        ldx     #0
+dl_next:
+        lda     LOGO_DATA,X       ; opcode
+        beq     dl_done
+        tay                       ; Y = opcode
+        inx
+        cpy     #$02
+        bcc     dl_solo           ; $01: set colour
+        cpy     #$05
+        bcs     dl_solo           ; $05: solid-fill flag
+        ; --- $02/$03/$04: x1 y1 x2 y2 ---
+        lda     LOGO_DATA,X
+        inx
+        sta     API_PARAMS+0      ; x1
+        lda     LOGO_DATA,X
+        inx
+        sta     API_PARAMS+2      ; y1
+        lda     LOGO_DATA,X
+        inx
+        sta     API_PARAMS+4      ; x2
+        lda     LOGO_DATA,X
+        inx
+        sta     API_PARAMS+6      ; y2
+        stz     API_PARAMS+1      ; high bytes: every coord is <= 255
+        stz     API_PARAMS+3
+        stz     API_PARAMS+5
+        stz     API_PARAMS+7
+        tya                       ; FUNCTION = opcode
+        bra     dl_trig
+dl_solo:
+        lda     LOGO_DATA,X
+        inx
+        sta     API_PARAMS+0
+        tya                       ; FUNCTION = opcode
+dl_trig:
+        sta     API_FUNCTION
+        lda     #GRP_GRAPHICS
+        sta     API_COMMAND       ; command last: triggers dispatch
+        jsr     WaitMessage
+        jmp     dl_next
+dl_done:
+        lda     #7                ; restore the default draw colour
+        sta     API_PARAMS+0      ; (white) before returning
+        lda     #FN_GFX_COLOR
+        jsr     GFX_TRIGGER
+        rts
+
+;***************************************************************
 ; Phase 7: sprite primitives (kernel API group 6).
 ;
 ; SPR_TRIGGER is identical in shape to GFX_TRIGGER (params first,
@@ -5375,13 +5470,16 @@ st_t37done:
         ; add. It used to add only EDCNT's low byte (inc EDSRC+1 on
         ; carry, never adding EDCNT+1), so for counts >= 256 the end
         ; pointers landed 256 bytes short and the backwards copy moved
-        ; the wrong block. Move 261 ($0105) bytes from $4000 to $4200
-        ; (the editor text-store region, unused after the T12/T19 editor
-        ; tests) and verify the moved block + restored pointers. ---
+        ; the wrong block. Move 261 ($0105) bytes from $4800 to $4A00
+        ; (scratch above the $4400 WORDS_BUILD list zone: by now the
+        ; runtime dictionary's headers reach past $4000, so the old
+        ; $4000/$4200 region would have overwritten them; the editor
+        ; store itself is unused after T12/T19) and verify the moved
+        ; block + restored pointers. ---
         lda     #38
         sta     CURTEST
-        ; zero $4000-$43FF (4 pages) via the SCR1/2 pointer
-        lda     #$40
+        ; zero $4800-$4BFF (4 pages) via the SCR1/2 pointer
+        lda     #$48
         sta     SCR2
         stz     SCR1
         ldy     #0
@@ -5391,10 +5489,10 @@ t38_zl: sta     (SCR1),Y
         bne     t38_zl
         inc     SCR2
         lda     SCR2
-        cmp     #$44
+        cmp     #$4C
         bne     t38_zl
-        ; src block $4000..$4104 (261 bytes): pattern $50+i
-        lda     #$40
+        ; src block $4800..$4904 (261 bytes): pattern $50+i
+        lda     #$48
         sta     SCR2
         stz     SCR1
         ldy     #0
@@ -5404,7 +5502,7 @@ t38_p1: tya
         sta     (SCR1),Y
         iny
         bne     t38_p1
-        inc     SCR2                    ; $4100
+        inc     SCR2                    ; $4900
         ldy     #0
 t38_p2: tya
         clc
@@ -5413,20 +5511,20 @@ t38_p2: tya
         iny
         cpy     #5
         bne     t38_p2
-        ; EDSRC = $4000, EDDST = $4200 (above src), EDCNT = $0105
+        ; EDSRC = $4800, EDDST = $4A00 (above src), EDCNT = $0105
         stz     EDSRC
-        lda     #$40
+        lda     #$48
         sta     EDSRC+1
         stz     EDDST
-        lda     #$42
+        lda     #$4A
         sta     EDDST+1
         lda     #$05
         sta     EDCNT
         lda     #$01
         sta     EDCNT+1
         jsr     ED_MOVDN
-        ; verify dst block $4200..$4304 == pattern $50+i
-        lda     #$42
+        ; verify dst block $4A00..$4B04 == pattern $50+i
+        lda     #$4A
         sta     SCR2
         stz     SCR1
         ldy     #0
@@ -5437,7 +5535,7 @@ t38_v1: tya
         bne     st_t38fail
         iny
         bne     t38_v1
-        inc     SCR2                    ; $4300
+        inc     SCR2                    ; $4B00
         ldy     #0
 t38_v2: tya
         clc
@@ -5451,12 +5549,12 @@ t38_v2: tya
         lda     EDSRC
         bne     st_t38fail
         lda     EDSRC+1
-        cmp     #$40
+        cmp     #$48
         bne     st_t38fail
         lda     EDDST
         bne     st_t38fail
         lda     EDDST+1
-        cmp     #$42
+        cmp     #$4A
         bne     st_t38fail
         bra     st_t38done
 st_t38fail:
@@ -5818,6 +5916,34 @@ st_t44fail:
         jsr     st_fail
 st_t44done:
 
+        ; --- T45: DRAW_LOGO smoke test (Phase 10). The renderer walks
+        ; the whole logo table through ~35 group-5 dispatches; the
+        ; kernel must come back with API_ERROR == 0 (DSPHandler clears
+        ; DERROR on entry and the graphics handlers never set it) and
+        ; must not touch the data stack -- sentinel 77 has to survive.
+        ; Drawing is idempotent: st_pp_done clears the screen and
+        ; redraws the logo after the self-test. ---
+        lda     #45
+        sta     CURTEST
+        lda     #77
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH                    ; TOS = 77 (sentinel)
+        jsr     DRAW_LOGO
+        lda     API_ERROR
+        bne     st_t45fail
+        lda     TOSL
+        cmp     #77
+        bne     st_t45fail
+        lda     TOSH
+        bne     st_t45fail
+        XCALL   W_DROP                  ; drop the sentinel
+        bra     st_t45done
+st_t45fail:
+        jsr     st_fail
+st_t45done:
+
         ; --- report ---
         lda     TESTFAIL
         bne     st_report_fail
@@ -5850,6 +5976,47 @@ st_pp_done:
         lda     #>MAIN_TCB
         sta     FIRST_TASK+1
         sta     CUR_TASK+1
+        ; --- Phase 10: clean video startup. Empty stacks for the
+        ; REPL (the data stack mirrors FORTH_INIT; the Forth return
+        ; stack is separate from the jsr/rts hardware stack, so
+        ; resetting it here cannot disturb the return to entry), wipe
+        ; every trace of the self-test off both video layers, draw
+        ; the logo band, reset the console colours (the editor tests
+        ; may have left them changed), park the cursor below the logo
+        ; and print the startup banner. ---
+        lda     #<DATASTK
+        sta     DSPL
+        lda     #>DATASTK
+        sta     DSPH
+        lda     #<RETBASE
+        sta     RSPL
+        lda     #>RETBASE
+        sta     RSPH
+        lda     #FN_CON_CLR
+        sta     API_FUNCTION
+        lda     #GRP_CONSOLE
+        sta     API_COMMAND             ; command last: triggers dispatch
+        jsr     WaitMessage
+        jsr     DRAW_LOGO               ; top band, y = 8..68
+        ; console colours: white on black, whatever the tests left
+        lda     #7
+        sta     API_PARAMS+0            ; fg = 7
+        stz     API_PARAMS+1            ; bg = 0
+        lda     #FN_CON_FB
+        sta     API_FUNCTION
+        lda     #GRP_CONSOLE
+        sta     API_COMMAND
+        jsr     WaitMessage
+        ; cursor to row 10, col 0 (2,7): below the logo band
+        stz     API_PARAMS+0
+        lda     #10
+        sta     API_PARAMS+1
+        lda     #FN_CON_POS
+        sta     API_FUNCTION
+        lda     #GRP_CONSOLE
+        sta     API_COMMAND
+        jsr     WaitMessage
+        jsr     BANNER                  ; two lines + blank line
         rts
 st_report_fail:
         ldx     #0
@@ -6111,11 +6278,14 @@ FAIL_MSG:
         .text "FORTH SELF-TEST: FAIL"
         .byte 0
 ; console banner strings (BANNER / boot_fail) -- ASCII 32-127 only
-OK_MSG:
-        .text "Forth started OK - free memory: "
+BNR1_MSG:
+        .text "NEO6502 FORTH  (65C02 DTC + MULTITASKING)"
         .byte 0
-BYTES_MSG:
-        .text " bytes"
+BNR2_MSG:
+        .text "45/45 TESTS OK -- "
+        .byte 0
+BNR3_MSG:
+        .text " BYTES FREE -- TYPE WORDS"
         .byte 0
 
 ; status-bar text shown by the editor (group 13 reads [len][chars])
@@ -6437,6 +6607,61 @@ SPAWNDEF:
         .word W_DUP
         .word W_ADD_TASK
         .word W_EXIT
+
+;***************************************************************
+; LOGO_DATA: table-driven logo bytecode, walked by DRAW_LOGO.
+; Top band of the 320x240 screen, y = 8..68:
+;   - left emblem (x 16..64): framed badge with three solid bars
+;     offset like a rising data stack (red/yellow/green)
+;   - block letters FORTH (x 76..210, y 16..52): thick rect
+;     strokes plus a double-line R leg, in a retro red/orange/
+;     yellow/green/cyan gradient
+;   - two accent stripes (y 64/66) spanning x 16..250
+; Colour indices are the firmware's default Pico-8 palette
+; (1 red, 2 green, 3 yellow, 6 cyan, 7 white, 11 orange).
+;***************************************************************
+LOGO_DATA:
+        ; --- emblem: cyan frame, solid stack bars ---
+        .byte $01,$06                   ; colour: cyan
+        .byte $03,$10,$0C,$40,$3C       ; RECT  16,12 ->  64,60  frame
+        .byte $05,$01                   ; solid fill on
+        .byte $01,$01                   ; colour: red
+        .byte $03,$14,$2E,$32,$34       ; RECT  20,46 ->  50,52  bottom bar
+        .byte $01,$03                   ; colour: yellow
+        .byte $03,$18,$24,$36,$2A       ; RECT  24,36 ->  54,42  middle bar
+        .byte $01,$02                   ; colour: green
+        .byte $03,$1C,$1A,$3A,$22       ; RECT  28,26 ->  58,32  top bar
+        ; --- FORTH: gradient letters, solid strokes ---
+        .byte $01,$01                   ; colour: red
+        .byte $03,$4C,$10,$51,$34       ; F stem   76,16 ->  81,52
+        .byte $03,$4C,$10,$62,$15       ; F top    76,16 ->  98,21
+        .byte $03,$4C,$20,$5C,$25       ; F mid    76,32 ->  92,37
+        .byte $01,$0B                   ; colour: orange
+        .byte $03,$68,$10,$7E,$15       ; O top   104,16 -> 126,21
+        .byte $03,$68,$2F,$7E,$34       ; O bottom 104,47 -> 126,52
+        .byte $03,$68,$15,$6D,$2F       ; O left  104,21 -> 109,47
+        .byte $03,$79,$15,$7E,$2F       ; O right 121,21 -> 126,47
+        .byte $01,$03                   ; colour: yellow
+        .byte $03,$84,$10,$89,$34       ; R stem  132,16 -> 137,52
+        .byte $03,$84,$10,$9A,$15       ; R top   132,16 -> 154,21
+        .byte $03,$95,$15,$9A,$25       ; R side  149,21 -> 154,37
+        .byte $03,$84,$20,$9A,$25       ; R mid   132,32 -> 154,37
+        .byte $02,$8C,$25,$94,$34       ; R leg   140,37 -> 148,52
+        .byte $02,$8F,$25,$9A,$34       ; R leg   143,37 -> 154,52
+        .byte $01,$02                   ; colour: green
+        .byte $03,$A0,$10,$B6,$15       ; T top   160,16 -> 182,21
+        .byte $03,$A8,$15,$AE,$34       ; T stem  168,21 -> 174,52
+        .byte $01,$06                   ; colour: cyan
+        .byte $03,$BC,$10,$C1,$34       ; H left  188,16 -> 193,52
+        .byte $03,$CB,$10,$D0,$34       ; H right 203,16 -> 208,52
+        .byte $03,$C1,$20,$CB,$25       ; H mid   193,32 -> 203,37
+        ; --- accent stripes ---
+        .byte $05,$00                   ; solid fill off
+        .byte $01,$06                   ; colour: cyan
+        .byte $02,$10,$40,$FA,$40       ; LINE  16,64 -> 250,64
+        .byte $01,$01                   ; colour: red
+        .byte $02,$10,$42,$FA,$42       ; LINE  16,66 -> 250,66
+        .byte $00                       ; end of table
 
 ;***************************************************************
 ; MAIN_TCB: the boot task's control block (Phase 4). Reserved
