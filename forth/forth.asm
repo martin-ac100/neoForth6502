@@ -93,6 +93,8 @@ WBPTL   = $012                         ; WORDS_BUILD: 16-bit write pointer
 WBPTH   = $013                         ; (destination WBSDAT)
 WBCNTL  = $014                         ; WORDS_BUILD: 16-bit length of the
 WBCNTH  = $015                         ; built " NAME1 NAME2 ..." list
+T43A    = $016                         ; T43: &BG_CNT stash ($16-$1F free)
+T43B    = $018                         ; T43: safety-cap counter ($18/$19)
 TIBPTR  = $30                         ; TIB address (usually $0500)
 INOFF   = $31                         ; parse offset within TIB
 CNT     = $32                         ; loop counter
@@ -705,14 +707,9 @@ W_SPACE:
         jsr     WriteCharacter
         jmp     NEXT
 
-; KEY ( -- c )  blocking read, echo handled by kernel
-W_KEY:
-        jsr     ReadCharacter
-        sta     SVL
-        lda     #0
-        sta     SVH
-        jsr     PUSH
-        jmp     NEXT
+; KEY is a static colon definition (KEYDEF, Phase 9): cooperative
+; poll-KEY?/PAUSE loop, suspension-safe. The old native blocking
+; W_KEY (kernel ReadCharacter $FFEE) is gone.
 
 ; TYPE ( addr u -- )  print u characters at addr
 W_TYPE:
@@ -1311,18 +1308,21 @@ word_done:
         rts
 
 ;***************************************************************
-; READ_LINE: read a console line into the TIB via the kernel
-; screen editor (ReadLine $FFEB). Result: TIB[0]=length,
-; TIB[1..length]=chars. Sets INOFF=1.
+; READ_LINE: cooperative console line read. Runs the RDLDEF colon
+; definition (poll KEY? / PAUSE / RL_CHAR) through the EXEC_XT
+; trampoline so every idle cycle yields to background tasks: a
+; NATIVE wait loop could not survive a scheduler suspension (W_MS
+; resumes the task at the next xt in the thread stream, never via
+; rts). Result: TIB[0]=length, TIB[1..length]=chars, TIBLEN=
+; length, INOFF=1. The prompt is printed by PROMPT and is never
+; captured in the buffer, so no PROMPTLEN skip is needed.
 ;***************************************************************
 READ_LINE:
-        ldx     #<TIBBASE
-        ldy     #>TIBBASE
-        jsr     ReadLine
-        lda     #1 + PROMPTLEN      ; skip the prompt captured in the line
-        sta     INOFF
-        lda     TIBBASE
-        sta     TIBLEN
+        lda     #<RDLDEF
+        sta     SVL
+        lda     #>RDLDEF
+        sta     SVH
+        jsr     EXEC_XT                 ; W_RETURN rts back here
         rts
 
 ;***************************************************************
@@ -2599,9 +2599,11 @@ wc_dp1:
         jmp     NEXT
 
 ;***************************************************************
-; PROMPT: print the input prompt. The kernel ReadLine echoes the
-; user's typing and CONGetScreenLine then captures the WHOLE line
-; (prompt included), so READ_LINE skips PROMPTLEN characters.
+; PROMPT: print the input prompt. The cooperative READ_LINE (RDLDEF)
+; echoes each character itself as it is typed, so the prompt is NOT
+; captured in the TIB and no PROMPTLEN skip is needed (INOFF starts
+; at 1). PROMPTLEN is retained as documentation of the old kernel
+; ReadLine behaviour.
 ;***************************************************************
 PROMPTLEN = 2
 PROMPT:
@@ -3749,6 +3751,140 @@ W_NOTE:
         stz     API_PARAMS+7            ; source = 0
         lda     #FN_SND_QUEUE
         jsr     SND_TRIGGER
+        jmp     NEXT
+
+;***************************************************************
+; Phase 9: cooperative REPL + multitasking ergonomics.
+;
+; W_KEYQ is the non-blocking half of the input pair; the blocking
+; KEY and the line reader are static colon definitions (KEYDEF /
+; RDLDEF, below) because a NATIVE internal wait loop cannot survive
+; a scheduler suspension: W_MS saves IPL and load_context resumes
+; with "jmp NEXT" at the next xt in the thread stream, never via
+; rts back into native code. The native helpers here never yield.
+;***************************************************************
+
+; KEY? ( -- c ): non-blocking key read. Group 2 fn 1 (KBDGetKey),
+; the same call ED_GETKEY uses: param0 = ASCII code, 0 when the
+; keyboard queue is empty. Pushes the code.
+W_KEYQ:
+        stz     API_PARAMS
+        lda     #FN_CON_KEY
+        sta     API_FUNCTION
+        lda     #GRP_CONSOLE
+        sta     API_COMMAND
+        jsr     WaitMessage
+        lda     API_PARAMS
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH
+        jmp     NEXT
+
+; RL_CHAR ( c -- flag ): handle one console line character.
+;   $0D (Enter):  emit CR, TIBLEN := TIB[0], INOFF := 1, flag = 1.
+;   $08/$7F (bs): if TIB[0] > 0, decrement it and echo
+;                 backspace-space-backspace; flag = 0.
+;   $20..$7E:    if TIB[0] < 250, append at TIB[1+TIB[0]], bump
+;                 TIB[0], echo the char; flag = 0.
+;   anything else: ignored, flag = 0.
+; TIB[0] is the live length (TIB chars live at TIBBASE+1..).
+W_RLCHAR:
+        jsr     POP                     ; SV = c
+        lda     SVL
+        cmp     #$0D
+        beq     rlchar_enter
+        cmp     #$08
+        beq     rlchar_bs
+        cmp     #$7F
+        beq     rlchar_bs
+        cmp     #$20
+        bcc     rlchar_none             ; < $20: ignore
+        cmp     #$7F
+        bcs     rlchar_none             ; >= $7F: ignore ($7F handled above)
+        ; --- printable: append if room ---
+        ldy     TIBBASE                 ; Y = length
+        cpy     #250
+        bcs     rlchar_none             ; line full: ignore
+        iny
+        sty     TIBBASE                 ; new length
+        tya
+        tax
+        lda     SVL
+        sta     TIBBASE,X               ; char at TIBBASE+1+(len-1)
+        lda     SVL
+        jsr     WriteCharacter          ; echo
+        bra     rlchar_none
+rlchar_bs:
+        ldy     TIBBASE
+        beq     rlchar_none             ; empty line: ignore
+        dey
+        sty     TIBBASE
+        lda     #$08
+        jsr     WriteCharacter
+        lda     #' '
+        jsr     WriteCharacter
+        lda     #$08
+        jsr     WriteCharacter
+        bra     rlchar_none
+rlchar_enter:
+        lda     #$0D
+        jsr     WriteCharacter          ; CR terminates the echo
+        lda     TIBBASE
+        sta     TIBLEN
+        lda     #1
+        sta     INOFF                   ; parse from TIB[1]; the prompt
+                                        ; was printed by PROMPT, never
+                                        ; captured in the buffer
+        lda     #1                      ; flag = 1: line complete
+        jsr     PUSH
+        jmp     NEXT
+rlchar_none:
+        lda     #0
+        jsr     PUSH
+        jmp     NEXT
+
+; PRIO! ( task_addr prio -- ): store the 16-bit priority into
+; TCB_PRIO of the task at task_addr (lower value runs first).
+; ( addr val -- ) convention: TOS = val = prio. Like !, both cells
+; are consumed (two POPs).
+W_PRIO_SET:
+        jsr     POP                     ; SV = prio, TOS = task_addr
+        lda     TOSL
+        clc
+        adc     #TCB_PRIO
+        sta     SCR1
+        lda     TOSH
+        adc     #0
+        sta     SCR2
+        ldy     #0
+        lda     SVL
+        sta     (SCR1),Y
+        iny
+        lda     SVH
+        sta     (SCR1),Y
+        jsr     POP                     ; pop task_addr -- both consumed
+        jmp     NEXT
+
+; SEM! ( task_addr sem_addr -- ): store the 16-bit semaphore
+; address into TCB_SEM of the task at task_addr. A task whose
+; TCB_SEM != 0 is only scheduled when *sem_addr != 0.
+W_SEM_SET:
+        jsr     POP                     ; SV = sem_addr, TOS = task_addr
+        lda     TOSL
+        clc
+        adc     #TCB_SEM
+        sta     SCR1
+        lda     TOSH
+        adc     #0
+        sta     SCR2
+        ldy     #0
+        lda     SVL
+        sta     (SCR1),Y
+        iny
+        lda     SVH
+        sta     (SCR1),Y
+        jsr     POP                     ; pop task_addr -- both consumed
         jmp     NEXT
 
 ; Phase-5 test-only stashes (page 3, free above TESTFAIL=$030D).
@@ -5462,6 +5598,60 @@ st_t41done:
 st_t42fail:
         jsr     st_fail
 st_t42done:
+        ; --- T43: cooperative idle yield (Phase 9). BG43 (priority 5)
+        ; increments BG_CNT three times, yielding with 10 MS between
+        ; increments, then halts. MAIN waits in the same KEY?/DROP/
+        ; PAUSE shape the cooperative READ_LINE uses, until BG_CNT ==
+        ; 3. The safety counter (T43B, cap 2048 iterations) makes a
+        ; broken BG43 FAIL instead of hanging the 8s harness. Sentinel
+        ; 77 sits below everything: MAIN suspends and resumes through
+        ; MAIN_TCB inside the wait loop, so it must survive the context
+        ; switches (BG43 runs on its own TCB stack). ---
+        lda     #43
+        sta     CURTEST
+        STLINE  TS_t43var              ; VARIABLE BG_CNT; BG_CNT -> &BG_CNT
+        lda     TOSL
+        sta     T43A
+        lda     TOSH
+        sta     T43A+1
+        XCALL W_DROP
+        STLINE  TS_t43bg               ; : BG43 BEGIN ... 3 = UNTIL ;
+        stz     T43B                   ; safety counter = 0
+        stz     T43B+1
+        lda     #77
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH                   ; TOS = 77 (sentinel)
+        STLINE  TS_t43spawn            ; ' BG43 5 SPAWN -> task_addr
+        XCALL W_DROP                   ; drop task_addr: sentinel on TOS
+st_t43loop:
+        XCALL W_KEYQ                   ; KEY? -> c (headless: always 0)
+        XCALL W_DROP                   ; drop c
+        XCALL W_PAUSE                  ; yield; resume via W_RETURN rts
+        ldy     #0
+        lda     (T43A),Y               ; BG_CNT
+        cmp     #3
+        beq     st_t43fin
+        inc     T43B                   ; safety counter++
+        bne     st_t43chk
+        inc     T43B+1
+st_t43chk:
+        lda     T43B+1
+        cmp     #8
+        bcs     st_t43fail             ; > 2048 iterations: BG43 stuck
+        bra     st_t43loop
+st_t43fin:
+        lda     TOSL                   ; sentinel must survive
+        cmp     #77
+        FAILJMP st_t43fail
+        lda     TOSH
+        FAILJMP st_t43fail
+        XCALL W_DROP                   ; drop the sentinel
+        bra     st_t43done
+st_t43fail:
+        jsr     st_fail
+st_t43done:
 
         ; --- report ---
         lda     TESTFAIL
@@ -5734,14 +5924,15 @@ TS_words:   .text "WORDS"
 ; T17: exact expected WORDS output (newest first, one leading
 ; space per name, then NUL). Must mirror the DEFW chain below.
 TS_words_exp:
-            .text " NOTE SFX BEEP SND-CH-RESET SND-RESET SPR-HIT"
-            .text " SPR-HIDE SPR-SET SPR-RESET ELLIPSE RECT LINE"
-            .text " PLOT COLOR CLS MS PAUSE ADD_TASK CREATE_TASK"
-            .text " I R> >R VARIABLE ALLOT HERE ' MS? WORDS EDIT"
-            .text " LOAD SAVE LOOP DO UNTIL BEGIN THEN ELSE IF ;"
-            .text " : BASE! DEC HEX U. . TYPE KEY SPACE CR EMIT"
-            .text " C! C@ ! @ NIP OVER SWAP DROP DUP U< = * NEGATE"
-            .text " - +"
+            .text " SPAWN SEM! PRIO! KEY? NOTE SFX BEEP"
+            .text " SND-CH-RESET SND-RESET SPR-HIT SPR-HIDE"
+            .text " SPR-SET SPR-RESET ELLIPSE RECT LINE PLOT"
+            .text " COLOR CLS MS PAUSE ADD_TASK CREATE_TASK I"
+            .text " R> >R VARIABLE ALLOT HERE ' MS? WORDS EDIT"
+            .text " LOAD SAVE LOOP DO UNTIL BEGIN THEN ELSE IF"
+            .text " ; : BASE! DEC HEX U. . TYPE KEY SPACE CR"
+            .text " EMIT C! C@ ! @ NIP OVER SWAP DROP DUP U<"
+            .text " = * NEGATE - +"
             .byte 0
 ; T18: 70-char word ("0123456789" x 7). With the R1 fix WORD must
 ; cap the NAMBUF count at 63 and never touch zero page above $9F.
@@ -5904,6 +6095,12 @@ TS_t42note:   .text "0 440 10 0 NOTE"
             .byte 0
 TS_t42chreset: .text "0 SND-CH-RESET"
             .byte 0
+TS_t43var:  .text "VARIABLE BG_CNT BG_CNT"
+            .byte 0
+TS_t43bg:   .text ": BG43 BEGIN BG_CNT @ 1 + DUP BG_CNT SWAP ! 10 MS BG_CNT @ 3 = UNTIL ;"
+            .byte 0
+TS_t43spawn: .text "' BG43 5 SPAWN"
+            .byte 0
 
 ; editor self-test (T12) line contents, copied into EDLINEBUF
 TS_edAB:    .text "AB"
@@ -5963,6 +6160,74 @@ T9LOOP:
         .word W_EXIT
 
 ;***************************************************************
+; Phase 9: static colon definitions (permanent words). Each CFA
+; is the 3-byte "jsr DOCOL"; threaded 2-byte xt cells follow,
+; ending with W_EXIT. Suspension-safe: when one of these yields
+; (W_PAUSE -> W_MS), W_MS saves IPL pointing at the cell after the
+; PAUSE xt, and load_context resumes threading exactly there.
+;***************************************************************
+
+; KEY ( -- c ): cooperative blocking key read. Polls KEY?; while it
+; returns 0, DROPs the zero and PAUSEs (yielding to background
+; tasks) until a key arrives. Replaces the old native blocking
+; W_KEY (kernel ReadCharacter $FFEE), which froze the CPU.
+KEYDEF:
+        .byte $20, <DOCOL, >DOCOL    ; CFA: jsr DOCOL
+KEYLOOP:
+        .word W_KEYQ                 ; KEY? -> c (0 = no key)
+        .word W_DUP                  ; c c
+        .word W_0BRANCH              ; pop one c; c == 0 -> KEYPause
+        .word KEYPause
+KEYGET:                              ; c != 0: [c]
+        .word W_EXIT                 ; return c
+KEYPause:                            ; c == 0: [0]
+        .word W_DROP                 ; --
+        .word W_PAUSE                ; yield; resume at the next cell
+        .word W_BRANCH
+        .word KEYLOOP
+
+; RDLDEF ( -- ): cooperative line reader (see READ_LINE above).
+; Polls KEY?; zero -> DROP + PAUSE + loop. A character goes to
+; RL_CHAR, which returns flag = 1 on Enter (line complete); the
+; loop exits then. TIB[0] tracks the live length.
+RDLDEF:
+        .byte $20, <DOCOL, >DOCOL    ; CFA: jsr DOCOL
+RLLOOP:
+        .word W_KEYQ                 ; -- c
+        .word W_DUP                  ; c c
+        .word W_0BRANCH              ; c == 0 -> RLNULL
+        .word RLNULL
+RLKEY:                               ; [c], c != 0
+        .word W_RLCHAR               ; ( c -- flag )
+        .word W_0BRANCH              ; flag == 0 (not Enter) -> RLLOOP
+        .word RLLOOP
+RLDONE:                              ; flag == 1: line complete
+        .word W_EXIT
+RLNULL:                              ; [0]
+        .word W_DROP                 ; --
+        .word W_PAUSE                ; yield; resume at the next cell
+        .word W_BRANCH
+        .word RLLOOP
+
+; SPAWN ( xt prio -- task_addr ): convenience wrapper -- CREATE_TASK
+; with xt, set the task's priority (PRIO!), then ADD_TASK. Returns
+; the task address. Stack trace: [xt prio] SWAP -> [prio xt]
+; CREATE_TASK -> [prio task] DUP >R -> [prio task] SWAP PRIO! -> []
+; R> -> [task] DUP ADD_TASK -> [task].
+SPAWNDEF:
+        .byte $20, <DOCOL, >DOCOL    ; CFA: jsr DOCOL
+        .word W_SWAP
+        .word W_CREATE_TASK
+        .word W_DUP
+        .word W_TO_R
+        .word W_SWAP
+        .word W_PRIO_SET
+        .word W_FROM_R
+        .word W_DUP
+        .word W_ADD_TASK
+        .word W_EXIT
+
+;***************************************************************
 ; MAIN_TCB: the boot task's control block (Phase 4). Reserved
 ; here (below DICT_END, outside the region the runtime dictionary
 ; grows up through) so nothing can allocate over it. .fill keeps
@@ -6002,7 +6267,7 @@ H_CSTORE:  DEFW H_CFETCH,      2,        W_CSTORE,  "C!"
 H_EMIT:    DEFW H_CSTORE,      4,        W_EMIT,    "EMIT"
 H_CR:      DEFW H_EMIT,        2,        W_CR,      "CR"
 H_SPACE:   DEFW H_CR,          5,        W_SPACE,   "SPACE"
-H_KEY:     DEFW H_SPACE,       3,        W_KEY,     "KEY"
+H_KEY:     DEFW H_SPACE,       3,        KEYDEF,    "KEY"
 H_TYPE:    DEFW H_KEY,         4,        W_TYPE,    "TYPE"
 H_DOT:     DEFW H_TYPE,        1,        W_DOT,     "."
 H_UDOT:    DEFW H_DOT,         2,        W_UDOT,    "U."
@@ -6049,8 +6314,12 @@ H_SNDCHRST: DEFW H_SNDRESET,   12,       W_SND_CH_RESET, "SND-CH-RESET"
 H_BEEP:    DEFW H_SNDCHRST,    4,        W_BEEP,       "BEEP"
 H_SFX:     DEFW H_BEEP,        3,        W_SFX,        "SFX"
 H_NOTE:    DEFW H_SFX,         4,        W_NOTE,       "NOTE"
+H_KEYQ:    DEFW H_NOTE,        4,        W_KEYQ,       "KEY?"
+H_PRIOSET: DEFW H_KEYQ,        5,        W_PRIO_SET,   "PRIO!"
+H_SEMSET:  DEFW H_PRIOSET,     4,        W_SEM_SET,    "SEM!"
+H_SPAWN:   DEFW H_SEMSET,      5,        SPAWNDEF,     "SPAWN"
 
-LAST_WORD = H_NOTE
+LAST_WORD = H_SPAWN
 DICT_END  = *
 
 ;***************************************************************
