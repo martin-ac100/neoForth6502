@@ -215,6 +215,19 @@ EX_PUTLINE    = $04                         ; callback: line N was edited
 EX_INSERTLINE = $05                         ; callback: insert blank at N
 EX_DELETELINE = $06                         ; callback: delete line N
 FN_CON_KEY    = $01                         ; 2,1 non-blocking read key
+FN_CON_CLR    = $0C                         ; 2,12 clear screen (graphics + console)
+
+;---------------------------------------------------------------;
+; Graphics API (group 5). Coordinates are 16-bit little-endian in ;
+; API_PARAMS: x1=+0/+1 y1=+2/+3 x2=+4/+5 y2=+6/+7 (verified in   ;
+; gfxcommands.cpp GFXGraphicsCommand / GFXSetDefaults).          ;
+;---------------------------------------------------------------;
+GRP_GRAPHICS  = $05
+FN_GFX_LINE   = $02                         ; 5,2 draw line   x1 y1 x2 y2
+FN_GFX_RECT   = $03                         ; 5,3 draw rect   x1 y1 x2 y2
+FN_GFX_ELLIPSE= $04                         ; 5,4 draw ellipse x1 y1 x2 y2
+FN_GFX_PIXEL  = $05                         ; 5,5 draw pixel  x y
+FN_GFX_COLOR  = $40                         ; 5,64 set draw colour (param0)
 
 ;---------------------------------------------------------------;
 ; Editor memory                                                   ;
@@ -3435,6 +3448,115 @@ edok\@:
 
 ST_EDFAIL = $0630                        ; T12 failure accumulator
 
+;***************************************************************
+; Phase 6: graphics primitives (kernel API group 5).
+;
+; Calling convention (matches GET_MS / FIO_TRIGGER / ED_GETKEY):
+; set API_PARAMS+n first, then API_FUNCTION, then API_COMMAND
+; LAST (the emulator dispatches synchronously on that write), then
+; jsr WaitMessage. The kernel's graphics entry points preserve
+; A/X/Y/zero page (WriteCharacter-style PHA/PLA wrappers), so the
+; helpers below may keep state in SCR1-SCR6 across the trigger.
+;***************************************************************
+
+; GFX_TRIGGER: A = function number; API_PARAMS must already be set.
+; Stores the function, writes the group to the control port and waits.
+GFX_TRIGGER:
+        sta     API_FUNCTION
+        lda     #GRP_GRAPHICS
+        sta     API_COMMAND               ; command last: triggers dispatch
+        jsr     WaitMessage
+        rts
+
+; POPXY2: pop two cells (top = y) into API_PARAMS: x -> +0/+1,
+; y -> +2/+3. Consumes both. Clobbers SV (and TOS per POP).
+POPXY2:
+        jsr     POP                     ; SV = y, TOS = x
+        lda     SVL
+        sta     API_PARAMS+2
+        lda     SVH
+        sta     API_PARAMS+3
+        lda     TOSL                    ; x is now TOS
+        sta     API_PARAMS+0
+        lda     TOSH
+        sta     API_PARAMS+1
+        jsr     POP                     ; remove x (SV = x, TOS = below)
+        rts
+
+; POPXY4: pop four cells (top = y2) into API_PARAMS in the order
+; x1 y1 x2 y2 (x1 -> +0/+1, y1 -> +2/+3, x2 -> +4/+5, y2 -> +6/+7).
+; Consumes all four. Used by LINE / RECT / ELLIPSE.
+POPXY4:
+        jsr     POP                     ; SV = y2, TOS = x2
+        lda     SVL
+        sta     API_PARAMS+6
+        lda     SVH
+        sta     API_PARAMS+7
+        jsr     POP                     ; SV = x2, TOS = y1
+        lda     SVL
+        sta     API_PARAMS+4
+        lda     SVH
+        sta     API_PARAMS+5
+        jsr     POP                     ; SV = y1, TOS = x1
+        lda     SVL
+        sta     API_PARAMS+2
+        lda     SVH
+        sta     API_PARAMS+3
+        lda     TOSL                    ; x1 is now TOS
+        sta     API_PARAMS+0
+        lda     TOSH
+        sta     API_PARAMS+1
+        jsr     POP                     ; remove x1
+        rts
+
+; CLS ( -- ): clear the screen (graphics layer + console memory).
+; Group 2 function 12 -- group 5 has no clear (its fn 34 only resets
+; the palette), and CONClearScreen erases both layers.
+W_CLS:
+        lda     #FN_CON_CLR
+        sta     API_FUNCTION
+        lda     #GRP_CONSOLE
+        sta     API_COMMAND
+        jsr     WaitMessage
+        jmp     NEXT
+
+; COLOR ( fg -- ): set the current drawing colour (5,64, param0).
+W_COLOR:
+        jsr     POP                     ; SV = fg
+        lda     SVL
+        sta     API_PARAMS+0
+        lda     #FN_GFX_COLOR
+        jsr     GFX_TRIGGER
+        jmp     NEXT
+
+; PLOT ( x y -- ): draw one pixel at (x, y) (5,5).
+W_PLOT:
+        jsr     POPXY2
+        lda     #FN_GFX_PIXEL
+        jsr     GFX_TRIGGER
+        jmp     NEXT
+
+; LINE ( x1 y1 x2 y2 -- ): draw a line (5,2).
+W_LINE:
+        jsr     POPXY4
+        lda     #FN_GFX_LINE
+        jsr     GFX_TRIGGER
+        jmp     NEXT
+
+; RECT ( x1 y1 x2 y2 -- ): draw a rectangle (5,3).
+W_RECT:
+        jsr     POPXY4
+        lda     #FN_GFX_RECT
+        jsr     GFX_TRIGGER
+        jmp     NEXT
+
+; ELLIPSE ( x1 y1 x2 y2 -- ): draw an ellipse (5,4).
+W_ELLIPSE:
+        jsr     POPXY4
+        lda     #FN_GFX_ELLIPSE
+        jsr     GFX_TRIGGER
+        jmp     NEXT
+
 ; Phase-5 test-only stashes (page 3, free above TESTFAIL=$030D).
 ; Survive EXEC_LINE (which clobbers SCR1-SCR4 and NAMBUF).
 T33A    = $030E                         ; T33: SEM data-cell address
@@ -5000,6 +5122,50 @@ st_t38done:
 st_t39fail:
         jsr     st_fail
 st_t39done:
+        ; --- T40: graphics primitives (API group 5, plus the 2,12
+        ; clear). Sentinel 77 sits below every argument; each graphics
+        ; word must consume only its own arguments (leaving 77 on TOS)
+        ; and leave API_ERROR == 0 (the dispatcher clears it, and the
+        ; group-5 draw entries never set it). All coordinates are inside
+        ; the graphics screen, so nothing clips into an error. CLS is
+        ; group 2 fn 12 (CONClearScreen erases graphics + console); the
+        ; debug-port banner is group 1 fn 10, so it survives the clear. ---
+        lda     #40
+        sta     CURTEST
+        lda     #77
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH                    ; TOS = 77 (sentinel)
+        STLINE  TS_t40color             ; 1 COLOR
+        lda     API_ERROR
+        bne     st_t40fail
+        STLINE  TS_t40plot              ; 10 20 PLOT
+        lda     API_ERROR
+        bne     st_t40fail
+        STLINE  TS_t40line              ; 0 0 50 50 LINE
+        lda     API_ERROR
+        bne     st_t40fail
+        STLINE  TS_t40rect              ; 5 5 20 20 RECT
+        lda     API_ERROR
+        bne     st_t40fail
+        STLINE  TS_t40ell               ; 30 30 60 60 ELLIPSE
+        lda     API_ERROR
+        bne     st_t40fail
+        STLINE  TS_t40cls               ; CLS (2,12)
+        lda     API_ERROR
+        bne     st_t40fail
+        ; the sentinel must still be on TOS (no word popped it)
+        lda     TOSL
+        cmp     #77
+        bne     st_t40fail
+        lda     TOSH
+        bne     st_t40fail
+        XCALL W_DROP                    ; drop the sentinel, leave stack as found
+        bra     st_t40done
+st_t40fail:
+        jsr     st_fail
+st_t40done:
 
         ; --- report ---
         lda     TESTFAIL
@@ -5272,12 +5438,12 @@ TS_words:   .text "WORDS"
 ; T17: exact expected WORDS output (newest first, one leading
 ; space per name, then NUL). Must mirror the DEFW chain below.
 TS_words_exp:
-            .text " MS PAUSE ADD_TASK CREATE_TASK I R> >R"
-            .text " VARIABLE ALLOT HERE ' MS? WORDS EDIT LOAD"
-            .text " SAVE LOOP DO UNTIL BEGIN THEN ELSE IF ; :"
-            .text " BASE! DEC HEX U. . TYPE KEY SPACE CR EMIT C!"
-            .text " C@ ! @ NIP OVER SWAP DROP DUP U< = * NEGATE"
-            .text " - +"
+            .text " ELLIPSE RECT LINE PLOT COLOR CLS MS PAUSE"
+            .text " ADD_TASK CREATE_TASK I R> >R VARIABLE ALLOT"
+            .text " HERE ' MS? WORDS EDIT LOAD SAVE LOOP DO UNTIL"
+            .text " BEGIN THEN ELSE IF ; : BASE! DEC HEX U. ."
+            .text " TYPE KEY SPACE CR EMIT C! C@ ! @ NIP OVER"
+            .text " SWAP DROP DUP U< = * NEGATE - +"
             .byte 0
 ; T18: 70-char word ("0123456789" x 7). With the R1 fix WORD must
 ; cap the NAMBUF count at 63 and never touch zero page above $9F.
@@ -5410,6 +5576,18 @@ TS_t37def:  .text "VARIABLE T37V"
             .byte 0
 TS_t37type: .text "55 T37V 2 TYPE"
             .byte 0
+TS_t40color: .text "1 COLOR"
+            .byte 0
+TS_t40plot:  .text "10 20 PLOT"
+            .byte 0
+TS_t40line:  .text "0 0 50 50 LINE"
+            .byte 0
+TS_t40rect:  .text "5 5 20 20 RECT"
+            .byte 0
+TS_t40ell:   .text "30 30 60 60 ELLIPSE"
+            .byte 0
+TS_t40cls:   .text "CLS"
+            .byte 0
 
 ; editor self-test (T12) line contents, copied into EDLINEBUF
 TS_edAB:    .text "AB"
@@ -5540,8 +5718,14 @@ H_CTASK:   DEFW H_I,           11,       W_CREATE_TASK, "CREATE_TASK"
 H_ADDT:    DEFW H_CTASK,       8,        W_ADD_TASK,   "ADD_TASK"
 H_PAUSE:   DEFW H_ADDT,        5,        W_PAUSE,      "PAUSE"
 H_MS:      DEFW H_PAUSE,       2,        W_MS,         "MS"
+H_CLS:     DEFW H_MS,          3,        W_CLS,        "CLS"
+H_COLOR:   DEFW H_CLS,         5,        W_COLOR,      "COLOR"
+H_PLOT:    DEFW H_COLOR,       4,        W_PLOT,       "PLOT"
+H_LINE:    DEFW H_PLOT,        4,        W_LINE,       "LINE"
+H_RECT:    DEFW H_LINE,        4,        W_RECT,       "RECT"
+H_ELLIPSE: DEFW H_RECT,        7,        W_ELLIPSE,    "ELLIPSE"
 
-LAST_WORD = H_MS
+LAST_WORD = H_ELLIPSE
 DICT_END  = *
 
 ;***************************************************************
