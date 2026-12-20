@@ -4,10 +4,6 @@ A complete interactive Forth system for the [Neo6502](http://www.neo6502.com)
 retro-computer, written in 6502 assembly for the emulator in
 [`../../neo6502-firmware`](../../neo6502-firmware).
 
-> **Not the Hello World example.** The `run.sh` in the *parent* directory runs
-> the minimal hello-world demo (prints a message, no input, by design).
-> This directory contains the Forth system — run it from here.
-
 ## Usage
 
 ```
