@@ -25,8 +25,8 @@ mode never goes there either way.
 ║$0100-$01FF  6502 hardware stack (SP starts $FF, grows DOWN)                    ║
 ║$0200-$02FF  Forth return stack (RETBASE, grows UP, 256 B)                      ║
 ║$0300-$030C  sys vars: LAST, DP, FIND/NUMBER results, TIBLO/HI, ERRFLG          ║
-║$030E-$0310  T33 test stashes                                            [test] ║
-║$0311-$03FF  free                                                               ║
+║$030D-$0311  TESTFAIL + T33 test stashes                                 [test] ║
+║$0312-$03FF  free                                                               ║
 ║$0400-$04FF  NAMBUFB + EDLINEBUF (editor line scratch)                          ║
 ║$0500-$05FF  TIBBASE (terminal input buffer)                                    ║
 ║$0600-$06FF  HDRBUF, FMODE/FERR, EDLCNT/EDLINENO/EDLEN/EDFOUND/EDCNT            ║
@@ -44,12 +44,12 @@ mode never goes there either way.
 ╠════════════════════════════════════════════════════════════════════════════════╣
 ║$21F9-$7FFF  FREE dictionary growth room — 24,071 B  <-- banner N               ║
 ║              (LOAD refuses DP >= $8000)                                        ║
+║$4800-$4BFF    T38 ED_MOVDN scratch — inside the dict room       [test]         ║
 ║$8000-...    EDTXTBASE: editor text store, [len][chars...] lines, UP            ║
 ║$A000-~$A320 WBSDAT: WORDS_BUILD list (~800 B)                     [test]       ║
-║$4800-$4BFF  T38 ED_MOVDN scratch (zeroed + pattern blocks)          [test]     ║
-║$4C00-$BFEF  free RAM (~29 KB, minus the editor store & WBSDAT above)           ║
+║$A321-$BFEF  free RAM (~6 KB, between WBSDAT and the data stack)                ║
 ║$BFF0        DATASTK top — data stack grows DOWN from here (toward              ║
-║              the image; collision only after ~22K entries)                     ║
+║              the image; collision only after ~20K entries)                     ║
 ║$C000-$FEFF  free / unused (~16 KB)                                             ║
 ╠════════════════════════════════════════════════════════════════════════════════╣
 ║$FF00-$FF04  kernel API mailbox: COMMAND, FUNCTION, ERROR, STATUS,              ║

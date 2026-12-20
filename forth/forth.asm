@@ -1239,7 +1239,7 @@ wb_b2:
 ; WRDBUF path truncated/wrapped past 255). Ends with CR. Does
 ; not touch the data stack.
 ;
-; The kernel's WriteCharacter entry ($FC5B) is PHA/PLA-wrapped:
+; The kernel's WriteCharacter entry ($FFF1) is PHA/PLA-wrapped:
 ; it preserves A, X, Y, the zero page and C/V, clobbering only
 ; the Z/N flags (its WaitMessage does LDA $FF00). So the walk
 ; state in HPTRL/H and SCR1 survives the calls, and the Z/N-
