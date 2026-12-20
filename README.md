@@ -1,35 +1,265 @@
 # neoForth6502
 
-A complete interactive Forth system for the [Neo6502](http://www.neo6502.com)
-retro-computer, written in 6502 assembly for the emulator in
-[`../neo6502-firmware`](../neo6502-firmware).
+A complete, self-contained interactive Forth system for the
+[Neo6502](http://www.neo6502.com) retro-computer, written in 6502 assembly
+(one contiguous raw image loaded at `$0800`, overwriting BASIC). It targets
+the emulator in [`../neo6502-firmware`](../neo6502-firmware) and talks to the
+Neo6502 kernel exclusively through its documented API ports (`$FF00`–`$FF04`).
 
-## What's in it
+Everything lives in a single source file — `forth/forth.asm` (~5,400 lines):
+dictionary, compiler, interpreter, screen-editor integration, file I/O,
+cooperative multitasking, and a 38-test headless boot self-test.
 
-- **Direct-threaded Forth**: interpreter and colon compiler (`:` `;`),
-  arithmetic, `IF/ELSE/THEN`, `BEGIN/UNTIL`, `DO/LOOP`, `VARIABLE`,
-  `>R`/`R>`, `WORDS`, …
-- **Screen editor** (kernel group-13 callback FSM) with `EDIT`
-- **File `SAVE`/`LOAD`** (kernel group 3) round-trip
-- **Cooperative multitasking**: priority-sorted tasks, `PAUSE`/`MS`,
-  semaphores, `CREATE_TASK`/`ADD_TASK`
-- **34-test headless boot self-test**, reported on the debug port
-  (`FORTH SELF-TEST: PASS`)
+## Repository layout
 
-## Usage
+| Path | Contents |
+|---|---|
+| `forth/forth.asm` | the whole system (64tass source, 65C02) |
+| `forth/run.sh` | assemble + run graphically in the emulator |
+| `forth/test.sh` | headless end-to-end self-test (the CI gate) |
+| `forth/README.md` | word reference, usage examples, detailed memory map |
+| `forth_cooperative_multitasking_specification.md` | design specification the multitasking subsystem implements (reference document) |
+| `Neo6502_User_Handbook-1.pdf`, `6502_data.pdf` | reference material |
+
+## Quick start
 
 ```
 cd forth
-./run.sh      # assemble with 64tass and run in the emulator (opens a window)
-./test.sh     # headless end-to-end test (boot self-test must print PASS)
+./run.sh      # assemble with 64tass, run in the emulator (opens a window)
+./test.sh     # headless test: boot self-test must print PASS
 ```
 
-The full documentation — word reference, memory map, build details — lives in
-[`forth/README.md`](forth/README.md). The multitasking upgrade instructions
-that drove the design are in
-[`neo6502_forth_upgrade_multitasking_instructions.md`](neo6502_forth_upgrade_multitasking_instructions.md).
+`test.sh` assembles with symbols (`--labels forth.lbl --vice-labels
+--map forth.map`), boots the image cold at `$0800` with dummy SDL drivers and
+a fresh temporary storage directory, and requires exit code 124 (the machine
+is still running at timeout — i.e. it reached the interactive loop) together
+with the `FORTH SELF-TEST: PASS` banner on stderr. Any other outcome fails.
+
+Manual headless run (the shape `test.sh` uses):
+
+```
+timeout 8 env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
+  ../../neo6502-firmware/bin/neo forth.neo@800 cold "path:/tmp/dbg"
+```
+
+All self-test output goes to the **debug port** (kernel system function 10),
+which the emulator mirrors to stderr — the video console is invisible in
+headless runs.
+
+## Boot flow
+
+```
+entry ($0800):  sei / cld / SP = $FF
+           →  FORTH_INIT     stacks, DP, BASE, scheduler boot state
+           →  SELF_TEST      38 tests, results on the debug port
+           →  TESTFAIL == 0? → main_loop (PROMPT / READ_LINE / EXEC_LINE)
+                             → halt otherwise (test.sh sees no PASS)
+```
+
+## Architecture
+
+### Direct-threaded code (DTC)
+
+There is no interpreted dispatch loop and no tagged triples: every word's
+code-field address (CFA) points at its body, and bodies are threaded code.
+
+- **Header**: `[link:2][len:1][name][cfa:2]`. `len` bit 7 marks a colon
+  definition, bit 6 an *immediate* (executed at compile time, not compiled).
+  The static dictionary is built by a `DEFW` macro chain ending at
+  `LAST_WORD`/`DICT_END`; the runtime dictionary grows up from `DICT_END`.
+- **Colon bodies**: the CFA holds `jsr DOCOL`. `DOCOL` saves the caller's
+  instruction pointer on the Forth return stack, then threads the 2-byte xt
+  cells that follow; the body ends with `.word W_EXIT`, which pops the saved
+  IP and continues. (The 6502's JSR pushes the address of the instruction's
+  *last byte*; DOCOL's `pla; adc #1` lands exactly on the first threaded
+  cell — stack values that look "mid-instruction" in a dump are normal.)
+- **NEXT**: fetches the 16-bit xt at `IPL:IPH` (65C02 `lda (IPL)`), advances
+  IP by 2, and `jmp (WL)`. The work registers `WL:WH` live at `$0A/$0B`;
+  `$0A` deliberately dodges the classic `JMP ($xxFF)` page-boundary bug.
+- **Literals** compile to `[W_LIT][value:2]`; **control flow** to
+  `[W_0BRANCH/W_BRANCH][target:2]`, patched in place by `THEN`/`ELSE` (the
+  fixup address is stashed in `FIXL/H` because the compile helper clobbers
+  `SCRPT`).
+- **Two execution worlds.** Threaded words end in `jmp NEXT` and can only be
+  entered through the threading machinery. Rts-style kernel helpers
+  (`PUSH`/`POP`/`NUMBER`/`WORD`/`FIND`, the `ED_*` editor callbacks) are
+  `jsr`-callable. `EXEC_XT` bridges the worlds: it points `IPL/IPH` at
+  `TRAMPOLINE` (`[xt][W_RETURN]`, where `W_RETURN: rts`), so a threaded xt
+  chain returns cleanly into rts-style code. Immediates (`;` `IF` `ELSE`
+  `THEN` `BEGIN` `UNTIL` `DO` `LOOP`) run at compile time via
+  `EXEC_INDIRECT`; `:` itself is threaded.
+
+### Interpreter and compiler
+
+- Input arrives as whole lines (kernel `ReadLine`) into the TIB at `$0500`
+  (`[len][chars]`); `WORD` parses tokens into the upper-casing `NAMBUF`
+  (`$60`–`$9F`, 63-char names), `NUMBER` converts them in `BASE`.
+- In interpret state (`STATE = 0`) words execute immediately; in compile
+  state (`:` … `;`) unknown words compile their xt, numbers compile
+  literals, immediates run. `DO…LOOP` pushes a loop frame on the Forth
+  return stack; `I` reads the index.
+- `VARIABLE name` defines a word whose code field pushes the address of a
+  2-byte cell; `@`/`!` access it. Note: `!` here is `( addr value -- )` —
+  the *address* is pushed first (reverse of ANS Forth).
+
+### Memory map
+
+| Region | Use |
+|---|---|
+| `$0000`–`$004F` | zero-page hot variables (see below) |
+| `$0050`–`$0055` | editor move pointers (`EDSRC`/`EDDST`/`EDTXTPT`, must be zp for `(zp),Y`) |
+| `$0060`–`$009F` | `NAMBUF` word-parse buffer |
+| `$0100`–`$01FF` | 6502 hardware stack only — page reserved exclusively for it |
+| `$0200`–`$02FF` | Forth return stack (`RETBASE`, grows up) |
+| `$0300`–`$0311` | absolutes: `LAST`/`DP`/FIND results/`ERRFLG`/`TESTFAIL` + test stashes `T33A`/`T33B` |
+| `$0400`–`$04FF` | editor line scratch (`EDLINEBUF`) |
+| `$0500`–`$05FF` | text input buffer (TIB) |
+| `$0600`–`$06FF` | file-I/O + editor scratch (save header `HDRBUF`, editor state) |
+| `$0640`– | `WRDBUF` (WORDS output buffer, grows with the dictionary) |
+| `$0800`– | code, then the static dictionary; `DICT_END` just past the last header |
+| `$0800`+DP↑ | runtime dictionary (`HERE`/`ALLOT`, `VARIABLE`, colon bodies, task TCBs) |
+| `$4000`– | editor text store (grows up; keep clear of the dictionary) |
+| `$BFF0`↓ | data stack (`DATASTK`, grows down) |
+
+Zero page: TOS mirrored at `$00/$01`, DSP `$02/$03`, SV `$04/$05`,
+Forth-RS pointer `$06/$07`, `BASE`/`STATE` `$08/$09`, DTC work registers
+`WL:WH` `$0A/$0B`, instruction pointer `IPL:IPH` `$0C/$0D`, test-only DP
+stash `DP0` `$10/$11`, scheduler state `$22`–`$2C` (`FIRST_TASK`, `CUR_TASK`,
+`TMP_TASK`, `NOW`, `FWAKE`, `HAS_WAIT`), scratch/pointers to `$4F`,
+`CURTEST` (current self-test number) at `$3E`.
+
+### Cooperative multitasking
+
+Implements
+[`forth_cooperative_multitasking_specification.md`](forth_cooperative_multitasking_specification.md):
+a cooperative, priority-ordered scheduler — one task runs at a time, tasks
+yield only voluntarily (`PAUSE`/`MS`), so there are no preemptions and no
+reentrancy concerns.
+
+- **TCB — 108 bytes (54 cells), exactly the spec layout**: `wake_at` (+0),
+  `*semaphore` (+2), `*next` (+4), priority (+6, lower = higher priority),
+  saved `DSP` (+8) / `RSP` (+10), private 32-cell data stack (+12, grows
+  down from +76, with a dummy cell at +74), private 16-cell return stack
+  (+76, grows up).
+- **Task list**: singly linked `FIRST_TASK` list sorted by ascending
+  priority; `ADD_TASK ( task_addr -- )` inserts stably (equal priorities
+  keep insertion order).
+- **`CREATE_TASK ( xt -- task_addr )`** allocates a TCB *plus* a 4-byte
+  trampoline `[xt][W_TASK_HALT]` at `DP` (112 bytes total) and seeds the
+  initial RSP with the trampoline address — the first `load_context` jumps
+  into the task body, and falling off the end lands in `W_TASK_HALT`.
+  The xt is read from TOS into SV *without* POP (a POP would move the item
+  below the xt into TOS, where the result write would clobber it).
+- **`MS ( n -- )`** sets `wake_at = now + n`, saves the context, and runs
+  the scheduler: walk the list, skip tasks that are not time-ready
+  (`wake_at` in the future) or semaphore-blocked (`*sem != 0`); if nothing
+  is ready, busy-wait on the kernel's 100 Hz timer until the earliest
+  `wake_at` (re-polling if every task is semaphore-blocked), then restore
+  the first ready task's DSP/RSP/IP and resume via `jmp NEXT`. Time
+  comparisons use signed differences, so the 16-bit timer can wrap safely.
+- **`PAUSE`** is an immediate yield: it pushes a dummy 0 cell (the resume
+  path's `POP TOS` needs one cell under TOS) and falls through into `MS`.
+- **`W_TASK_HALT`** (reached when a task body falls off its trampoline)
+  removes the task from the list and yields — finished tasks run exactly
+  once. The list surgery is split into `ht_unlink` (jsr/rts-balanced, unit
+  testable) + a yield; the head check is a full **16-bit** compare (a
+  low-byte-only compare mistakes any task sharing the head's low byte for
+  the head and clobbers `FIRST_TASK`).
+- **Semaphores**: `TCB_SEM = 0` means "always ready"; otherwise the task
+  runs only when `*sem != 0`. The flag is never consumed automatically —
+  it is a binary the user signals (`SEM 1 !`).
+- **Boot task**: `MAIN_TCB` (priority 10) is reserved as static `.fill`
+  bytes below `DICT_END` and interprets on the global
+  `DATASTK`/`RETBASE` stacks; its context is saved into its TCB only
+  across a yield, so native code (self-test, editor) is transparent to the
+  scheduler. It is deliberately *not* at the spec's suggested `$0700` —
+  `WORDS`' unbounded `WRDBUF` at `$0640` grows into that region.
+
+### Screen editor (kernel API group 13)
+
+`EDIT` opens the kernel's multi-line screen editor on a fresh buffer. The
+host supplies the text store through the group-13 callback FSM
+(`INITIALISE` reports the line count, `GETLINE`/`PUTLINE` move
+`[len][chars]` lines through `EDLINEBUF`, `INSERTLINE`/`DELETELINE` adjust
+the store via the 16-bit block movers `ED_MOVEUP`/`ED_MOVDN`, `GETKEY`
+supplies keys, exit callback 0 on ESC). The kernel handles the cursor,
+insertion and deletion UI; on **ESC the edited lines are interpreted in
+order**, so multi-line `: … ;` definitions work across editor lines. The
+FSM cannot be driven headlessly (the emulator injects no keys), so the
+self-test covers the handshake and the store operations directly.
+
+### File I/O and console (kernel API group 3 / console)
+
+- `SAVE name` writes the runtime dictionary (`DICT_END`..`DP`) to `name` in
+  the storage directory: header `[DP][LAST]` + dictionary bytes; `LOAD name`
+  reads it back and re-links. Both use channel I/O (open/store-or-load/read/
+  write/close); `run.sh`/`test.sh` point the emulator at a `path:` storage
+  directory for this.
+- Console input via `ReadLine`/`ReadCharacter` (non-blocking key poll for
+  the console group), output via `WriteCharacter`; `MS?` reads the kernel
+  timer (`GET_MS`: 100 Hz ticks, converted to ms).
+- **API call order matters**: the emulator dispatches a message
+  synchronously on the *write* to `API_COMMAND` (`$FF00`) using whatever
+  `API_FUNCTION`/`API_PARAMS` already hold — so a helper must set the
+  function and params **before** storing the command byte, then
+  `jsr WaitMessage`. Storing the command first fires the handler with the
+  previous message's stale function/params.
+
+## Self-test
+
+38 tests run headlessly at boot and report on the debug port
+(`FORTH SELF-TEST: PASS` / `FAIL` + the failing numbers in hex). Coverage:
+arithmetic and stack ops; colon compilation and control flow (`IF`/`BEGIN`/
+`DO`); `DOVAR`/`VARIABLE` store-fetch; `NUMBER` edge cases; `WORD` parsing
+(length caps, EOF guards); console/kernel handshake; editor group-13
+handshake and text-store movers; `SAVE`/`LOAD` round-trip including
+`FORGET`-style dictionary truncation; `WORDS`; scheduler context save/restore
+(`R>` sentinel), `CREATE_TASK`/`ADD_TASK` (sentinels below the xt survive),
+semaphore gating, `ht_unlink` list surgery (low-byte-collision rejection,
+mid-list splice, head path), `TYPE` cell consumption, `HERE`/`ALLOT`,
+`MAIN_TCB` priority init, and the 16-bit editor move (261-byte tail).
+
+Two hard-won lessons are encoded in the test suite itself:
+
+- Every 16-bit subtraction must keep its two `sbc`s **adjacent** — a `cmp`
+  between them clobbers the borrow (the 6502's CMP updates C to `A ≥ V`),
+  which made T27 fail spuriously depending on the image layout.
+- Every regression test is proven to *fail* on the known-buggy build before
+  being trusted (e.g. swapping back a buggy `W_TYPE` hangs T37; a
+  low-byte-only head compare fails T36). A test that cannot fail is not a
+  test.
+
+## Development notes
+
+- Assemble with `64tass --mw65c02 --nostart` (raw binary at `$0800`, no NEO
+  header); the emulator supplies the kernel at `$FC00`. The image is fully
+  self-contained — no `.include` of firmware files.
+- 64tass quirks handled in-source: relative branches reach only ±127 (the
+  `FAILJMP` macro provides unlimited-range fail jumps), and this build has
+  no `.res`/`.space` (use `.fill`).
+- The emulator writes a full 64K `memory.dump` to its CWD when killed by
+  SIGTERM — useful for post-mortems (see
+  `~/.config/opencode/skills/neo6502-dev/debugging.md`).
+- `pkill -x neo` (never `pkill -f 'bin/neo'` — it matches the invoking
+  shell too).
+
+## Known limitations / ANS differences
+
+- `!` is `( addr value -- )` (address pushed first — reverse of ANS).
+- 16-bit cells only; no double-number arithmetic.
+- `DO…LOOP` has no `+LOOP`, `LEAVE`; no quoted literals (`'` returns an xt
+  but there is no `[']`/`POSTPONE`).
+- The scheduler busy-waits (no sleep/power-management call); `MS?` is a
+  non-blocking 16-bit millisecond query.
+- Names are upper-cased and limited to 63 characters.
+- The screen editor needs interactive keys; it is untestable headlessly.
 
 ## Requirements
 
-- `64tass` (assembler)
+- `64tass` (Turbo Assembler/Compiler for 6502/65C02)
 - The `neo6502-firmware` emulator built (`make linux` in that directory)
+
+## Word reference
+
+See [`forth/README.md`](forth/README.md) for the complete word table and
+usage examples.
