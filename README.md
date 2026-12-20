@@ -6,9 +6,9 @@ A complete, self-contained interactive Forth system for the
 the emulator in [`../neo6502-firmware`](../neo6502-firmware) and talks to the
 Neo6502 kernel exclusively through its documented API ports (`$FF00`–`$FF04`).
 
-Everything lives in a single source file — `forth/forth.asm` (~6,300 lines):
+Everything lives in a single source file — `forth/forth.asm` (~6,400 lines):
 dictionary, compiler, interpreter, screen-editor integration, file I/O,
-graphics/sprite/sound primitives, cooperative multitasking, and a 43-test
+graphics/sprite/sound primitives, cooperative multitasking, and a 44-test
 headless boot self-test.
 
 ## Repository layout
@@ -52,7 +52,7 @@ headless runs.
 ```
 entry ($0800):  sei / cld / SP = $FF
            →  FORTH_INIT     stacks, DP, BASE, scheduler boot state
-           →  SELF_TEST      43 tests, results on the debug port; on PASS
+           →  SELF_TEST      44 tests, results on the debug port; on PASS
            │                 DP/LAST and FIRST_TASK/CUR_TASK are reset to
            │                 boot state so the REPL starts clean
            →  TESTFAIL == 0? → main_loop (PROMPT / READ_LINE / EXEC_LINE)
@@ -97,8 +97,9 @@ code-field address (CFA) points at its body, and bodies are threaded code.
 - Input arrives as whole lines into the TIB at `$0500` (`[len][chars]`),
   assembled by the *cooperative* line reader (`RDLDEF`): it polls the
   non-blocking key read (`KEY?`, kernel group 2 fn 1) and `PAUSE`s while the
-  queue is empty, so background tasks keep running at the `> ` prompt.
-  (`ReadLine`/`ReadCharacter` would freeze the CPU.) `WORD` parses tokens
+  queue is empty, so background tasks keep running at the `> ` prompt;
+  `READ_LINE` resets `TIB[0]` on entry so lines never append to the
+  previous one. (`ReadLine`/`ReadCharacter` would freeze the CPU.) `WORD` parses tokens
   into the upper-casing `NAMBUF` (`$60`–`$9F`, 63-char names), `NUMBER`
   converts them in `BASE`.
 - In interpret state (`STATE = 0`) words execute immediately; in compile
@@ -229,7 +230,7 @@ self-test covers the handshake and the store operations directly.
 
 ## Self-test
 
-43 tests run headlessly at boot and report on the debug port
+44 tests run headlessly at boot and report on the debug port
 (`FORTH SELF-TEST: PASS` / `FAIL` + the failing numbers in hex). Coverage:
 arithmetic and stack ops; colon compilation and control flow (`IF`/`BEGIN`/
 `DO`); `DOVAR`/`VARIABLE` store-fetch; `NUMBER` edge cases; `WORD` parsing
@@ -245,7 +246,9 @@ mid-list splice, head path), `TYPE` cell consumption, `HERE`/`ALLOT`,
 sprite/sound API words (sentinel-checked, error-code verified), and T43: a
 spawned background task (priority 5) that increments a counter three times
 while the MAIN task waits in the cooperative `KEY?`/`PAUSE` loop — proving
-MAIN's sentinel survives scheduler suspend/resume through `MAIN_TCB`.
+MAIN's sentinel survives scheduler suspend/resume through `MAIN_TCB`,
+and T44: the `W_RLCHAR` line-character handler driven directly (append /
+backspace / Enter, the resulting TIB, `TIBLEN`/`INOFF`, sentinel below).
 
 Hard-won lessons are encoded in the test suite itself:
 
@@ -259,11 +262,14 @@ Hard-won lessons are encoded in the test suite itself:
 - A word taking `( addr val -- )` must consume **both** cells (two `POP`s,
   like `!`) — T43's first `PRIO!`/`SEM!` popped once, left the task address
   on the stack, and desynced `SPAWN` (the sentinel check caught it).
+- `PUSH` takes its value from **`SV`, not A** — T44's `W_RLCHAR` first set
+  A and pushed the stale `SV` (the typed char) as the "flag", which ended
+  the cooperative line reader on the first keystroke (T44 catches it).
 - Every regression test is proven to *fail* on the known-buggy build before
   being trusted (e.g. swapping back a buggy `W_TYPE` hangs T37; a
   low-byte-only head compare fails T36; an 8-bit-wrapping list builder
-  fails T39; a one-POP `PRIO!` fails T43). A test that cannot fail is not
-  a test.
+  fails T39; a one-POP `PRIO!` fails T43; a flag pushed from A instead of
+  SV fails T44). A test that cannot fail is not a test.
 
 ## Development notes
 

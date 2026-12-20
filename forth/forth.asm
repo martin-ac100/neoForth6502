@@ -1313,11 +1313,14 @@ word_done:
 ; trampoline so every idle cycle yields to background tasks: a
 ; NATIVE wait loop could not survive a scheduler suspension (W_MS
 ; resumes the task at the next xt in the thread stream, never via
-; rts). Result: TIB[0]=length, TIB[1..length]=chars, TIBLEN=
-; length, INOFF=1. The prompt is printed by PROMPT and is never
-; captured in the buffer, so no PROMPTLEN skip is needed.
+; rts). TIB[0] is reset on entry, so each line starts at length 0
+; instead of appending to the previous one. Result: TIB[0]=length,
+; TIB[1..length]=chars, TIBLEN=length, INOFF=1. The prompt is
+; printed by PROMPT and is never captured in the buffer, so no
+; PROMPTLEN skip is needed.
 ;***************************************************************
 READ_LINE:
+        stz     TIBBASE                 ; fresh line: length 0
         lda     #<RDLDEF
         sta     SVL
         lda     #>RDLDEF
@@ -3836,13 +3839,17 @@ rlchar_enter:
         sta     INOFF                   ; parse from TIB[1]; the prompt
                                         ; was printed by PROMPT, never
                                         ; captured in the buffer
-        lda     #1                      ; flag = 1: line complete
-        jsr     PUSH
+        lda     #1                      ; flag = 1: line complete.
+        sta     SVL                     ; PUSH takes its value from
+        stz     SVH                     ; SV, not A -- the char popped
+        jsr     PUSH                    ; into SV above is dead here
         jmp     NEXT
 rlchar_none:
         lda     #0
-        jsr     PUSH
-        jmp     NEXT
+        sta     SVL                     ; flag = 0. Pushing SV instead
+        stz     SVH                     ; would push the typed char,
+        jsr     PUSH                    ; and RDLDEF would end on the
+        jmp     NEXT                    ; first keystroke
 
 ; PRIO! ( task_addr prio -- ): store the 16-bit priority into
 ; TCB_PRIO of the task at task_addr (lower value runs first).
@@ -5652,6 +5659,105 @@ st_t43fin:
 st_t43fail:
         jsr     st_fail
 st_t43done:
+        ; --- T44: W_RLCHAR unit test (Phase 9 input-handler fix).
+        ; Feeds 'A' 'B' $08 (backspace) 'C' $0D (Enter) through the
+        ; cooperative line character handler: the four non-Enter chars
+        ; must each return flag 0, Enter must return exactly 1. 'B' is
+        ; appended then erased, so the TIB ends up [2,'A','C'],
+        ; TIBLEN == 2, INOFF == 1. The buggy build pushed the typed
+        ; char out of SV (PUSH reads SV, not A), so the first char's
+        ; "flag" was non-zero and RDLDEF ended on the first
+        ; keystroke. Sentinel 77 sits below the whole exchange. ---
+        lda     #44
+        sta     CURTEST
+        stz     TIBBASE                 ; empty line
+        lda     #77
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH                    ; TOS = 77 (sentinel)
+        lda     #'A'                    ; 'A': append, flag 0
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH
+        XCALL   W_RLCHAR
+        lda     TOSL
+        FAILJMP st_t44fail              ; flag must be 0
+        lda     TOSH
+        FAILJMP st_t44fail
+        XCALL   W_DROP                  ; drop flag: sentinel on TOS
+        lda     #'B'                    ; 'B': append, flag 0
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH
+        XCALL   W_RLCHAR
+        lda     TOSL
+        FAILJMP st_t44fail
+        lda     TOSH
+        FAILJMP st_t44fail
+        XCALL   W_DROP
+        lda     #8                      ; backspace: remove 'B', flag 0
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH
+        XCALL   W_RLCHAR
+        lda     TOSL
+        FAILJMP st_t44fail
+        lda     TOSH
+        FAILJMP st_t44fail
+        XCALL   W_DROP
+        lda     #'C'                    ; 'C': append, flag 0
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH
+        XCALL   W_RLCHAR
+        lda     TOSL
+        FAILJMP st_t44fail
+        lda     TOSH
+        FAILJMP st_t44fail
+        XCALL   W_DROP
+        lda     #13                     ; Enter: flag 1, line complete
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH
+        XCALL   W_RLCHAR
+        lda     TOSL
+        cmp     #1
+        FAILJMP st_t44fail              ; flag must be exactly 1
+        lda     TOSH
+        FAILJMP st_t44fail
+        XCALL   W_DROP                  ; drop flag: sentinel on TOS
+        lda     TIBBASE                 ; length = 2
+        cmp     #2
+        FAILJMP st_t44fail
+        lda     TIBBASE+1               ; 'A' survived the backspace
+        cmp     #'A'
+        FAILJMP st_t44fail
+        lda     TIBBASE+2               ; 'C'
+        cmp     #'C'
+        FAILJMP st_t44fail
+        lda     TIBLEN
+        cmp     #2
+        FAILJMP st_t44fail
+        lda     INOFF
+        cmp     #1
+        FAILJMP st_t44fail
+        ; the sentinel must still be on TOS
+        lda     TOSL
+        cmp     #77
+        FAILJMP st_t44fail
+        lda     TOSH
+        FAILJMP st_t44fail
+        XCALL   W_DROP
+        bra     st_t44done
+st_t44fail:
+        jsr     st_fail
+st_t44done:
 
         ; --- report ---
         lda     TESTFAIL

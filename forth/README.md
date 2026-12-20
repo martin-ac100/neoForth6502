@@ -15,7 +15,7 @@ retro-computer, written in 6502 assembly for the emulator in
 and starts the emulator with `path:../storage`, so the boot self-test's
 SAVE/LOAD round-trip and interactive `SAVE`/`LOAD` have a place to work.
 
-On boot the system runs a 43-test self-test (reported on the debug port,
+On boot the system runs a 44-test self-test (reported on the debug port,
 i.e. the emulator's stderr — `FORTH SELF-TEST: PASS`); on PASS the
 dictionary (`DP`/`LAST`) and the scheduler (`FIRST_TASK`/`CUR_TASK`) are
 reset to boot state, then it drops into the interactive loop with a `> `
@@ -126,8 +126,8 @@ Spawn a task that ticks and beeps every 500 ms, then keep interacting:
 
 ```
 > VARIABLE TICK
-> : CHIME  BEGIN  BEEP  500 MS  TICK @ 1 + DUP TICK SWAP !
-              TICK @ 10 U<  UNTIL ;
+> : CHIME  BEGIN  BEEP  500 MS  TICK @ 1 + TICK SWAP !
+              TICK @ 10 =  UNTIL ;
 > ' CHIME 5 SPAWN DROP
 ```
 
@@ -148,7 +148,7 @@ to the graphics layer with no image set needed):
 ```
 > VARIABLE N
 > : PAINT  BEGIN  1 COLOR  N @ 10 * 50 PLOT
-              300 MS  N @ 1 + DUP N SWAP !  N @ 20 U<  UNTIL ;
+              300 MS  N @ 1 + N SWAP !  N @ 20 =  UNTIL ;
 > ' PAINT 5 SPAWN DROP
 ```
 
@@ -187,9 +187,11 @@ reentrancy concerns.
   transparent to the scheduler. The interactive REPL is *not* transparent:
   `READ_LINE` runs a cooperative colon-definition line reader (`RDLDEF`) that
   `PAUSE`s on every idle poll of `KEY?`, so background tasks run while you wait
-  at the `> ` prompt. (A native wait loop could not do this — `W_MS` resumes a
-  suspended task at the next xt in the thread stream via `jmp NEXT`, never via
-  `rts` back into native code — which is why `KEY`/`READ_LINE` are colon words.)
+  at the `> ` prompt; `READ_LINE` resets `TIB[0]` on entry so each line starts
+  fresh instead of appending to the previous one. (A native wait loop could not
+  do this — `W_MS` resumes a suspended task at the next xt in the thread stream
+  via `jmp NEXT`, never via `rts` back into native code — which is why
+  `KEY`/`READ_LINE` are colon words.)
 - `SPAWN ( xt prio -- task_addr )` bundles `CREATE_TASK` + `PRIO!` + `ADD_TASK`
   into one step for ergonomic spawning.
 
