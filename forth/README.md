@@ -18,8 +18,12 @@ SAVE/LOAD round-trip and interactive `SAVE`/`LOAD` have a place to work.
 On boot the system runs a 44-test self-test (reported on the debug port,
 i.e. the emulator's stderr — `FORTH SELF-TEST: PASS`); on PASS the
 dictionary (`DP`/`LAST`) and the scheduler (`FIRST_TASK`/`CUR_TASK`) are
-reset to boot state, then it drops into the interactive loop with a `> `
-prompt.
+reset to boot state, then one line goes to the video console —
+`Forth started OK - free memory: N bytes` (N = `$4000 - HERE`, the
+dictionary's growth room below the editor text store) — and it drops into
+the interactive loop with a `> ` prompt. On FAIL the console shows
+`FORTH SELF-TEST: FAIL` instead and the machine halts (the debug-port
+report is the only place the failing test numbers appear).
 
 ## Words
 

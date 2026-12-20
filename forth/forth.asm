@@ -309,12 +309,27 @@ entry:
         lda     #'3'
         jsr     DEBUG_EMIT
         lda     TESTFAIL
-        bne     halt                  ; self-test failed: stop here
+        bne     boot_fail             ; self-test failed: stop here
+        jsr     BANNER                ; one console line: started OK + free memory
 main_loop:
         jsr     PROMPT
         jsr     READ_LINE
         jsr     EXEC_LINE
         jmp     main_loop
+boot_fail:
+        ; one console line so a failed boot is visible on the video
+        ; console -- the debug-port FAIL banner never reaches it, and
+        ; without this a failed boot looks exactly like a dead machine.
+        ldx     #0
+bf_loop:
+        lda     FAIL_MSG,X
+        beq     bf_cr
+        jsr     WriteCharacter
+        inx
+        jmp     bf_loop
+bf_cr:
+        lda     #13
+        jsr     WriteCharacter
 halt:   jmp     halt
 
 ;***************************************************************
@@ -785,6 +800,83 @@ dbg_hex_char:                        ; A = nibble 0-15 -> hex char (clobbers A)
         rts
 dbg_hex_digit:
         adc     #'0'
+        rts
+
+; PDEC16: SV = unsigned 16-bit value -> print it decimal on the video
+; console (native rts-style; the threaded W_UDOT prints in BASE and
+; ends in jmp NEXT, so boot code cannot jsr it). Digits are collected
+; least-significant-first in DBGBUF, then printed reversed -- same
+; algorithm as W_UDOT, divisor forced to 10. UDMOD preserves A/X/Y;
+; WriteCharacter preserves A/X/Y/ZP (Z/N dead), and no flag-dependent
+; branch follows a clobbering call without re-establishing flags.
+PDEC16:
+        lda     SVL
+        ora     SVH
+        bne     pdec_nz
+        lda     #'0'
+        jsr     WriteCharacter
+        rts
+pdec_nz:
+        stz     IDX
+        lda     #10
+        sta     SCR5
+        stz     SCR6
+pdec_loop:
+        jsr     UDMOD                   ; SCR1/2 = rem, SCR3/4 = quot
+        lda     SCR3
+        sta     SVL
+        lda     SCR4
+        sta     SVH                     ; SV = quotient
+        lda     SCR1
+        ora     #'0'                    ; rem 0..9 -> '0'..'9'
+        ldx     IDX
+        sta     DBGBUF,X
+        inc     IDX
+        lda     SCR3
+        ora     SCR4
+        bne     pdec_loop
+        ; print digits reversed (last stored = most significant)
+        ldx     IDX
+        dex
+pdec_ploop:
+        lda     DBGBUF,X
+        jsr     WriteCharacter
+        dex
+        bpl     pdec_ploop
+        rts
+
+; BANNER: the one-line startup message on the video console:
+; "Forth started OK - free memory: N bytes" + CR. N = EDTXTBASE - DP:
+; the runtime dictionary's growth room below the $4000 editor text
+; store (LOAD enforces the same bound). Called only after the self-test
+; passes, so its presence on screen means a correct boot.
+BANNER:
+        ldx     #0
+bn_loop:
+        lda     OK_MSG,X
+        beq     bn_num
+        jsr     WriteCharacter
+        inx
+        jmp     bn_loop
+bn_num:
+        sec
+        lda     #<EDTXTBASE
+        sbc     DPL
+        sta     SVL                     ; the two sbcs stay adjacent
+        lda     #>EDTXTBASE            ; (a cmp between them would eat
+        sbc     DPH                    ; the borrow) and each half is
+        sta     SVH                     ; stored before use
+        jsr     PDEC16
+        ldx     #0
+bn_suf:
+        lda     BYTES_MSG,X
+        beq     bn_cr
+        jsr     WriteCharacter
+        inx
+        jmp     bn_suf
+bn_cr:
+        lda     #13
+        jsr     WriteCharacter
         rts
 
 ;***************************************************************
@@ -4462,9 +4554,10 @@ st_t16nf:
 st_t16done:
 
         ; --- T17: WORDS_BUILD produces the exact expected list ---
-        ; Compared in memory against TS_words_exp; the built string
-        ; is also dumped to the debug port between [ ] markers so the
-        ; actual WORDS output can be eyeballed in the log.
+        ; Compared in memory against TS_words_exp. On failure the
+        ; built string is dumped to the debug port between [ ] markers
+        ; (ts17_dump) so the actual WORDS output can be eyeballed in
+        ; the log; a passing boot stays quiet.
         lda     #17
         sta     CURTEST
         ; reset the runtime dictionary to the static state: earlier
@@ -4480,41 +4573,6 @@ st_t16done:
         lda     #>LAST_WORD
         sta     LASTH
         jsr     WORDS_BUILD             ; WBSDAT = list, WBCNT = length
-        lda     #'['
-        jsr     DEBUG_EMIT
-        ; dump the built list to the debug port (16-bit walk:
-        ; DEBUG_EMIT preserves A/X/Y/ZP, clobbers only Z/N, and
-        ; every flag-dependent branch below re-establishes them)
-        lda     #<WBSDAT
-        sta     SCR1
-        lda     #>WBSDAT
-        sta     SCR2                    ; SCR1/2 = read pointer
-        clc
-        lda     SCR1
-        adc     WBCNTL
-        sta     SCR3
-        lda     SCR2
-        adc     WBCNTH
-        sta     SCR4                    ; SCR3/4 = end pointer
-ts17_dl:
-        lda     SCR1
-        cmp     SCR3
-        bne     ts17_d1
-        lda     SCR2
-        cmp     SCR4
-        beq     ts17_de
-ts17_d1:
-        ldy     #0
-        lda     (SCR1),Y
-        jsr     DEBUG_EMIT
-        inc     SCR1
-        bne     ts17_d2
-        inc     SCR2
-ts17_d2:
-        jmp     ts17_dl
-ts17_de:
-        lda     #']'
-        jsr     DEBUG_EMIT
         ; expected length? 16-bit scan of TS_words_exp to its NUL
         lda     #<TS_words_exp
         sta     SCR1
@@ -4582,6 +4640,7 @@ ts17_c1:
 ts17_ok:
         bra     st_t17done
 st_t17nf:
+        jsr     ts17_dump               ; failure only: eyeball the actual list
         jsr     st_fail
 st_t17done:
 
@@ -5815,6 +5874,45 @@ st_fail:
         tax
         rts
 
+; ts17_dump: dump the built WORDS list (WBSDAT/WBCNT) to the debug
+; port between [ ] markers -- T17 failure path only, so a passing boot
+; stays quiet. 16-bit walk: DEBUG_EMIT preserves A/X/Y/ZP and clobbers
+; only Z/N, and every flag-dependent branch re-establishes flags.
+ts17_dump:
+        lda     #'['
+        jsr     DEBUG_EMIT
+        lda     #<WBSDAT
+        sta     SCR1
+        lda     #>WBSDAT
+        sta     SCR2                    ; SCR1/2 = read pointer
+        clc
+        lda     SCR1
+        adc     WBCNTL
+        sta     SCR3
+        lda     SCR2
+        adc     WBCNTH
+        sta     SCR4                    ; SCR3/4 = end pointer
+ts17_dl:
+        lda     SCR1
+        cmp     SCR3
+        bne     ts17_d1
+        lda     SCR2
+        cmp     SCR4
+        beq     ts17_de
+ts17_d1:
+        ldy     #0
+        lda     (SCR1),Y
+        jsr     DEBUG_EMIT
+        inc     SCR1
+        bne     ts17_d2
+        inc     SCR2
+ts17_d2:
+        jmp     ts17_dl
+ts17_de:
+        lda     #']'
+        jsr     DEBUG_EMIT
+        rts
+
 st_push5:
         lda     #5
         jsr     st_pushv
@@ -6011,6 +6109,13 @@ PASS_MSG:
         .byte 0
 FAIL_MSG:
         .text "FORTH SELF-TEST: FAIL"
+        .byte 0
+; console banner strings (BANNER / boot_fail) -- ASCII 32-127 only
+OK_MSG:
+        .text "Forth started OK - free memory: "
+        .byte 0
+BYTES_MSG:
+        .text " bytes"
         .byte 0
 
 ; status-bar text shown by the editor (group 13 reads [len][chars])

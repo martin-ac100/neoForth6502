@@ -97,9 +97,20 @@ Caveats: everything is RAM-resident and lost at power-off (autostart is how
 you make it feel permanent); Forth's own `SAVE`/`LOAD` words work against
 the stick through the kernel file API, same as the emulator's `path:`
 directory; FAT is case-insensitive on real hardware (unlike the Linux
-emulator build); the self-test's `PASS` banner goes to the debug port, so
-on hardware watch the serial/monitor output — the `>` prompt on screen is
-the visible success signal.
+emulator build).
+
+What you see on screen at boot: the firmware's boot screen and the BASIC
+prompt, then — after `load "FORTHBOOT.NEO"` — exactly one line from Forth:
+`Forth started OK - free memory: N bytes` (N is the dictionary's growth room
+below the `$4000` editor text store), followed by the `> ` prompt. The
+44-test self-test is silent on the video console: its report (including the
+`PASS` banner) goes only to the kernel debug port — the serial line on
+hardware, stderr in the emulator. If the self-test fails, the console shows
+`FORTH SELF-TEST: FAIL` instead of the OK line and the machine halts, so a
+missing OK line is itself the failure signal. (The emulator also prints its
+own file/editor traces — `FIS*`/`ED:` lines — to the terminal during the
+self-test; that is emulator-side noise, not Forth output, and on hardware
+it lands on the Pico's USB serial console, never on the screen.)
 
 ## Boot flow
 
@@ -109,8 +120,12 @@ entry ($0800):  sei / cld / SP = $FF
            →  SELF_TEST      44 tests, results on the debug port; on PASS
            │                 DP/LAST and FIRST_TASK/CUR_TASK are reset to
            │                 boot state so the REPL starts clean
-           →  TESTFAIL == 0? → main_loop (PROMPT / READ_LINE / EXEC_LINE)
-                             → halt otherwise (test.sh sees no PASS)
+           →  TESTFAIL == 0? → BANNER   one video-console line:
+           │                 "Forth started OK - free memory: N bytes"
+           │                 (N = $4000 - HERE, the dictionary's growth room)
+           │                 → main_loop (PROMPT / READ_LINE / EXEC_LINE)
+                             → otherwise: "FORTH SELF-TEST: FAIL" on the
+                               console, then halt (test.sh sees no PASS)
 ```
 
 ## Architecture
