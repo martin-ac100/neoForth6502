@@ -15,7 +15,7 @@ retro-computer, written in 6502 assembly for the emulator in
 and starts the emulator with `path:../storage`, so the boot self-test's
 SAVE/LOAD round-trip and interactive `SAVE`/`LOAD` have a place to work.
 
-On boot the system runs a 34-test self-test (reported on the debug port,
+On boot the system runs a 38-test self-test (reported on the debug port,
 i.e. the emulator's stderr — `FORTH SELF-TEST: PASS`), then drops into the
 interactive loop with a `> ` prompt.
 

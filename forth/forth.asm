@@ -1894,7 +1894,7 @@ ht_yield:
 
 ; ht_unlink: remove CUR_TASK from the FIRST_TASK list; no-op when it
 ; is not in the list (already removed). jsr/rts-balanced so tests
-; can drive it directly (XCALL ht_unlink) without the scheduler.
+; can drive it directly (jsr ht_unlink) without the scheduler.
 ht_unlink:
         ; Head check -- 16-bit: a low-byte-only compare would treat
         ; CUR as the head whenever it merely shares FIRST's low byte,
@@ -3199,20 +3199,20 @@ ED_MOVDN:
         lda     EDCNT
         ora     EDCNT+1
         beq     emdn_done                ; nothing to move
-        lda     EDSRC                    ; point both one past the last byte
-        clc
+        lda     EDSRC                    ; point both one past the last
+        clc                             ; byte: full 16-bit add of EDCNT
         adc     EDCNT
         sta     EDSRC
-        bcc     emdn_s1
-        inc     EDSRC+1
-emdn_s1:
+        lda     EDSRC+1
+        adc     EDCNT+1                  ; + carry from the low-byte add
+        sta     EDSRC+1
         lda     EDDST
         clc
         adc     EDCNT
         sta     EDDST
-        bcc     emdn_d1
-        inc     EDDST+1
-emdn_d1:
+        lda     EDDST+1
+        adc     EDCNT+1
+        sta     EDDST+1
 emdn_loop:
         lda     EDSRC                    ; step both down to the current byte
         sec
@@ -4609,7 +4609,7 @@ st_t35done:
         ; a) fake TCB on page $3F (free RAM: above the image and
         ; the runtime dictionary, below the $4000 editor store),
         ; NEXT = 0; CUR = fake with MAIN's low byte
-        lda     MAIN_TCB
+        lda     #<MAIN_TCB
         sta     SCR1                    ; lo byte: shared with the fake
         lda     #$3F
         sta     SCR2                    ; fake page
@@ -4629,7 +4629,7 @@ st_t35done:
         sta     CUR_TASK
         lda     SCR2
         sta     CUR_TASK+1
-        XCALL ht_unlink                 ; must be a no-op
+        jsr     ht_unlink               ; must be a no-op
         lda     FIRST_TASK
         cmp     #<MAIN_TCB
         FAILJMP  st_t36fail
@@ -4665,7 +4665,7 @@ st_t35done:
         sta     CUR_TASK
         lda     DP0H
         sta     CUR_TASK+1
-        XCALL ht_unlink
+        jsr     ht_unlink
         lda     FIRST_TASK
         cmp     T33A                    ; head must be Y now
         FAILJMP  st_t36fail
@@ -4693,7 +4693,7 @@ st_t35done:
         sta     CUR_TASK
         lda     T33A+1
         sta     CUR_TASK+1
-        XCALL ht_unlink                 ; head path: FIRST = Y->next
+        jsr     ht_unlink               ; head path: FIRST = Y->next
         lda     FIRST_TASK
         cmp     #<MAIN_TCB
         FAILJMP  st_t36fail
@@ -4724,6 +4724,97 @@ st_t36done:
 st_t37fail:
         jsr     st_fail
 st_t37done:
+        ; --- T38: ED_MOVDN's end-pointer advance is a FULL 16-bit
+        ; add. It used to add only EDCNT's low byte (inc EDSRC+1 on
+        ; carry, never adding EDCNT+1), so for counts >= 256 the end
+        ; pointers landed 256 bytes short and the backwards copy moved
+        ; the wrong block. Move 261 ($0105) bytes from $3800 to $3A00
+        ; (free scratch above the runtime dictionary, below the $4000
+        ; editor store) and verify the moved block + restored pointers. ---
+        lda     #38
+        sta     CURTEST
+        ; zero $3800-$3BFF (4 pages) via the SCR1/2 pointer
+        lda     #$38
+        sta     SCR2
+        stz     SCR1
+        ldy     #0
+        lda     #0
+t38_zl: sta     (SCR1),Y
+        iny
+        bne     t38_zl
+        inc     SCR2
+        lda     SCR2
+        cmp     #$3C
+        bne     t38_zl
+        ; src block $3800..$3904 (261 bytes): pattern $50+i
+        lda     #$38
+        sta     SCR2
+        stz     SCR1
+        ldy     #0
+t38_p1: tya
+        clc
+        adc     #$50
+        sta     (SCR1),Y
+        iny
+        bne     t38_p1
+        inc     SCR2                    ; $3900
+        ldy     #0
+t38_p2: tya
+        clc
+        adc     #$50
+        sta     (SCR1),Y
+        iny
+        cpy     #5
+        bne     t38_p2
+        ; EDSRC = $3800, EDDST = $3A00 (above src), EDCNT = $0105
+        stz     EDSRC
+        lda     #$38
+        sta     EDSRC+1
+        stz     EDDST
+        lda     #$3A
+        sta     EDDST+1
+        lda     #$05
+        sta     EDCNT
+        lda     #$01
+        sta     EDCNT+1
+        jsr     ED_MOVDN
+        ; verify dst block $3A00..$3B04 == pattern $50+i
+        lda     #$3A
+        sta     SCR2
+        stz     SCR1
+        ldy     #0
+t38_v1: tya
+        clc
+        adc     #$50
+        cmp     (SCR1),Y
+        bne     st_t38fail
+        iny
+        bne     t38_v1
+        inc     SCR2                    ; $3B00
+        ldy     #0
+t38_v2: tya
+        clc
+        adc     #$50
+        cmp     (SCR1),Y
+        bne     st_t38fail
+        iny
+        cpy     #5
+        bne     t38_v2
+        ; pointers must be restored to their start values
+        lda     EDSRC
+        bne     st_t38fail
+        lda     EDSRC+1
+        cmp     #$38
+        bne     st_t38fail
+        lda     EDDST
+        bne     st_t38fail
+        lda     EDDST+1
+        cmp     #$3A
+        bne     st_t38fail
+        bra     st_t38done
+st_t38fail:
+        jsr     st_fail
+st_t38done:
 
         ; --- report ---
         lda     TESTFAIL
