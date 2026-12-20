@@ -1,0 +1,5035 @@
+;***************************************************************
+; Neo6502 Forth  --  a 6502 Forth system
+;
+; Phase 2: dictionary, FIND, NUMBER, word parsing, interpreter,
+;   colon definitions (: ;), control flow, core word set, boot
+;   self-test and interactive loop.
+; Phase 3: file I/O -- SAVE / LOAD store and restore the runtime
+;   dictionary to/from storage via the kernel file API (group 3).
+;   The filename is the next word on the line:
+;       SAVE myname      LOAD myname
+; Phase 4: screen editor -- EDIT opens the kernel's multi-line
+;   editor (API group 13) on a source buffer; on ESC the edited
+;   lines are interpreted (run) in order.
+;
+; Build & test (from the forth/ directory):
+;   ./run.sh     assemble + run in the emulator (window)
+;   ./test.sh    headless self-test (debug port -> stderr)
+;
+; One contiguous image loaded at $0800 (overwrites BASIC).
+;
+; Memory map:
+;   $0000-$004F  zero-page hot variables
+;   $0050-$0055  editor move pointers (zero page, for (,Y))
+;   $0060-$009F  NAMBUF word-parse buffer (zero page, 63-char names)
+;   $0100-$01FF 6502 hardware stack only (no Forth variables)
+;   $0200-$02FF return stack (grows up)
+;   $0300-$030D absolute variables (LAST/DATA/DP/FIND/NUM/TIB)
+;   $0400-$04FF editor line buffer (EDLINEBUF)
+;   $0500-$05FF terminal input buffer (TIB)
+;   $0600-$07FF file-I/O + editor scratch (save header, errors, vars)
+;   $0800-      code, then the dictionary (grows up)
+;   $4000-      editor text store (grows up; keep clear of dictionary)
+;   $B000-$BFF0 data stack (grows down)
+;
+; Cell = 16-bit little-endian. TOS mirrored at $00/$01.
+; Dictionary header: [link:2][len:1][name][cfa:2]
+;   len bit7 set => colon definition (CFA = first body cell).
+;   len bit6 set => immediate (executed at compile time).
+; Colon body (DTC): the CFA holds [$20,<DOCOL,>DOCOL] = "jsr DOCOL";
+; DOCOL saves the caller's IP on the Forth return stack and threads
+; the 2-byte xt cells that follow, ending with .word W_EXIT.
+; Threaded primitives end with "jmp NEXT"; literals are [W_LIT][value].
+;***************************************************************
+
+        * = $0800
+
+;---------------------------------------------------------------;
+; Zero-page variables                                             ;
+;---------------------------------------------------------------;
+TOSL    = $00
+TOSH    = $01
+DSPL    = $02
+DSPH    = $03
+SVL     = $04
+SVH     = $05
+RSPL    = $06
+RSPH    = $07
+BASE    = $08
+STATE   = $09
+WL      = $0A                         ; DTC work register: xt low byte for
+WH      = $0B                         ; NEXT's jmp (WL). ($0A avoids the
+                                      ; JMP ($xxFF) page-boundary bug)
+IPL     = $0C                         ; DTC instruction pointer: address of
+IPH     = $0D                         ; the next xt cell (replaces CPTRL/H)
+JSRPL   = $0A                         ; legacy alias = WL: generic 16-bit
+JSRPH   = $0B                         ; scratch pointer used by memory words
+HPTRL   = $0E                         ; FIND dictionary walk pointer
+HPTRH   = $0F
+NAMBUF  = $060                        ; [0]=count [1..63]=upper-case name.
+                                      ; Relocated from $10 to the free
+                                      ; $060-$09F region: 64 bytes hold a
+                                      ; full 63-char name (the dictionary's
+                                      ; 6-bit length limit). At the old $10
+                                      ; the buffer ended at $1F, so any word
+                                      ; of 16+ chars overran into SCRPTL and
+                                      ; the rest of zero page (R1).
+SCRPTL  = $020                         ; scratch 16-bit pointer (LOOP etc.)
+SCRPTH  = $21
+; --- Phase 4: cooperative-multitasking scheduler state ($22-$2C) ---
+FIRST_TASK= $022                       ; scheduler: head of priority-sorted TCB list
+CUR_TASK  = $024                       ; scheduler: currently executing TCB
+TMP_TASK  = $026                       ; scheduler: list traversal pointer
+NOWL      = $028                       ; scheduler: current ms timestamp (16-bit)
+NOWH      = $029
+FWAKE_L   = $02A                       ; scheduler: earliest upcoming wake_at
+FWAKE_H   = $02B
+HAS_WAIT  = $02C                       ; scheduler: 1 if any task waits on a future timer
+DP0L    = $010                         ; test-only DP stash: $10-$1F is free
+DP0H    = $011                         ; ever since NAMBUF moved to $060.
+                                       ; Used by T27 because NUMBER/UDMOD
+                                       ; clobbers SCR1-SCR4.
+TIBPTR  = $30                         ; TIB address (usually $0500)
+INOFF   = $31                         ; parse offset within TIB
+CNT     = $32                         ; loop counter
+SGN     = $33                         ; NUMBER sign flag
+DIG     = $34                         ; digit value
+IDX     = $35                         ; digit index / misc
+SCR1    = $36
+SCR2    = $37
+SCR3    = $38
+SCR4    = $39
+SCR5    = $3A
+SCR6    = $3B
+FIXL    = $3C                         ; pending branch fixup pointer
+FIXH    = $3D
+CURTEST = $3E                         ; self-test: current test number (1-9)
+DBGBUF  = $40                         ; 16-byte scratch for U. output
+
+;---------------------------------------------------------------;
+; Absolute variables ($0300 page)                                 ;
+; Moved off the $0100 page so page 1 is reserved exclusively for   ;
+; the 6502 hardware stack (SP starts at $FF, grows down into       ;
+; $0100-$010D otherwise -- evaluator Phase 1.1). $0300-$03FF is    ;
+; free RAM above the $0200-$02FF Forth return-stack region.        ;
+;---------------------------------------------------------------;
+LASTL   = $0300
+LASTH   = $0301
+DPL     = $0302                       ; dictionary pointer
+DPH     = $0303
+FCDL    = $0304                       ; FIND: code field address
+FCDH    = $0305
+FCTY    = $0306                       ; FIND: length byte (bit7 = colon)
+FNDOK   = $0307                       ; FIND: 1 = found
+NUMOK   = $0308                       ; NUMBER: 1 = ok
+TIBLEN  = $0309                       ; length of current input line
+TIBLO   = $030A
+TIBHI   = $030B
+ERRFLG  = $030C                       ; ? error flag
+
+;---------------------------------------------------------------;
+; Fixed addresses                                                 ;
+;---------------------------------------------------------------;
+RETBASE = $0200
+NAMBUFB = $0400
+TIBBASE = $0500
+DATASTK = $BFF0
+WRDLEN  = $0631                       ; WORDS_BUILD: length of built list
+WRDBUF  = $0640                       ; WORDS_BUILD: " NAME1 NAME2 ..." buffer
+
+;---------------------------------------------------------------;
+; TCB layout (Phase 4): 108-byte task control blocks              ;
+;---------------------------------------------------------------;
+TCB_WAKE  = 0                           ; TCB byte offsets (108-byte block)
+TCB_SEM   = 2
+TCB_NEXT  = 4
+TCB_PRIO  = 6
+TCB_DSP   = 8
+TCB_RSP   = 10
+TCB_DS_BOT= 12                          ; 32-cell data stack, grows down from +76
+TCB_RS_BOT= 76                          ; 16-cell return stack, grows up from +76
+TCB_SIZE  = 108
+
+;---------------------------------------------------------------;
+; Neo6502 kernel API                                              ;
+;---------------------------------------------------------------;
+API_COMMAND   = $FF00
+API_FUNCTION  = $FF01
+API_ERROR     = $FF02
+API_STATUS    = $FF03
+API_PARAMS    = $FF04
+WriteCharacter= $FFF1
+ReadCharacter = $FFEE
+ReadLine      = $FFEB
+WaitMessage   = $FFF4
+SendMessage   = $FFF7
+
+FN_DEBUG_WRITE= $0A
+GRP_SYSTEM    = $01
+GRP_CONSOLE   = $02
+FN_READ_CHAR  = $01
+
+;---------------------------------------------------------------;
+; File I/O API (group 3)                                          ;
+;---------------------------------------------------------------;
+GRP_FILEIO    = $03
+FN_LOAD_FIL   = $02                         ; 3,2 load file by name
+FN_STORE_FIL  = $03                         ; 3,3 store file by name
+FN_FILE_OPEN  = $04                         ; 3,4 open channel
+FN_FILE_CLOSE = $05                         ; 3,5 close channel
+FN_FILE_READ  = $08                         ; 3,8 read from channel
+FN_FILE_WRITE = $09                         ; 3,9 write to channel
+
+FCHAN         = $01                         ; channel used by SAVE/LOAD
+
+; File scratch (free RAM $0600-$07FF, between the TIB and the code).
+; Save image header: [DP:2][LAST:2] then the runtime dictionary.
+HDRBUF        = $0600
+FMODE         = $0604                       ; open mode for F_OPEN
+FERR          = $0605                       ; last API error code
+
+;---------------------------------------------------------------;
+; Screen editor API (group 13) -- callback state machine.        ;
+; The host owns the text; the editor owns the screen/keys.       ;
+; Drive: 13,1 (initialise) then loop { read callback from        ;
+; param0, service it, 13,2 (continue) } until param0 == 0.       ;
+;---------------------------------------------------------------;
+GRP_EDITOR    = $0D
+FN_ED_INIT    = $01                         ; 13,1 initialise editor
+FN_ED_CONT    = $02                         ; 13,2 re-enter / continue
+EX_EXIT       = $00                         ; callback: done (ESC)
+EX_INITIALISE = $01                         ; callback: report line count
+EX_GETLINE    = $02                         ; callback: supply line N
+EX_GETKEY     = $03                         ; callback: supply a key
+EX_PUTLINE    = $04                         ; callback: line N was edited
+EX_INSERTLINE = $05                         ; callback: insert blank at N
+EX_DELETELINE = $06                         ; callback: delete line N
+FN_CON_KEY    = $01                         ; 2,1 non-blocking read key
+
+;---------------------------------------------------------------;
+; Editor memory                                                   ;
+;---------------------------------------------------------------;
+EDTXTBASE = $4000                          ; text store: lines 1..N,
+                                           ; each [len:1][chars...].
+                                           ; Sits well above the runtime
+                                           ; dictionary (which grows up
+                                           ; from DICT_END ~$1DCA) and
+                                           ; below the data stack ($BFF0).
+EDLINEMAX = 255                           ; longest editable line
+EDLINEBUF = $0400                         ; [len][chars] scratch for
+                                           ; the GETLINE/PUTLINE pair
+                                           ; (EDSTATBUF is a data label
+                                           ;  in the image, see below)
+
+; Editor variables. Pointers dereferenced with indirect (,Y)
+; addressing MUST live in zero page. The kernel ROM touches no
+; zero page above $01, and Forth's hot variables are $00-$4F, so
+; $50-$55 (these editor pointers) and $60-$9F (NAMBUF, see top)
+; are free for our use. The remaining counters/flags are plain
+; bytes/words in $0620+.
+EDLCNT      = $0620                       ; number of lines in store
+EDLINENO    = $0622                       ; requested line number (2)
+EDLEN       = $0624                       ; line length scratch
+EDFOUND     = $0625                       ; FINDLINE: 1 = past the end
+EDIDX       = $0626                       ; generic 8-bit scratch
+EDCNT       = $0627                       ; move byte count (2)
+EDTXTEND    = $0629                       ; one past the last store byte (2)
+EDSRC       = $50                         ; move source pointer (2, zero page)
+EDDST       = $52                         ; move dest pointer (2, zero page)
+EDTXTPT     = $54                         ; walk pointer into store (2, zero page)
+
+;***************************************************************
+; Entry / reset
+;***************************************************************
+entry:
+        sei
+        cld
+        ldx     #$FF
+        txs
+        lda     #'1'
+        jsr     DEBUG_EMIT
+        jsr     FORTH_INIT
+        lda     #'2'
+        jsr     DEBUG_EMIT
+        jsr     SELF_TEST
+        lda     #'3'
+        jsr     DEBUG_EMIT
+        lda     TESTFAIL
+        bne     halt                  ; self-test failed: stop here
+main_loop:
+        jsr     PROMPT
+        jsr     READ_LINE
+        jsr     EXEC_LINE
+        jmp     main_loop
+halt:   jmp     halt
+
+;***************************************************************
+; FORTH_INIT
+;***************************************************************
+FORTH_INIT:
+        lda     #<DATASTK
+        sta     DSPL
+        lda     #>DATASTK
+        sta     DSPH
+        lda     #<RETBASE
+        sta     RSPL
+        lda     #>RETBASE
+        sta     RSPH
+        lda     #<DICT_END
+        sta     DPL
+        lda     #>DICT_END
+        sta     DPH
+        lda     #<LAST_WORD
+        sta     LASTL
+        lda     #>LAST_WORD
+        sta     LASTH
+        lda     #10
+        sta     BASE
+        lda     #0
+        sta     STATE
+        lda     #<TIBBASE
+        sta     TIBPTR
+        sta     TIBLO
+        lda     #>TIBBASE
+        sta     TIBPTR+1
+        sta     TIBHI
+        lda     #0
+        sta     ERRFLG
+        ; --- Phase 4: scheduler boot ---
+        lda     #10
+        sta     MAIN_TCB+TCB_PRIO
+        sta     MAIN_TCB+TCB_PRIO+1
+        stz     MAIN_TCB+TCB_WAKE
+        stz     MAIN_TCB+TCB_WAKE+1
+        stz     MAIN_TCB+TCB_SEM
+        stz     MAIN_TCB+TCB_SEM+1
+        stz     MAIN_TCB+TCB_NEXT
+        stz     MAIN_TCB+TCB_NEXT+1
+        lda     #<MAIN_TCB
+        sta     FIRST_TASK
+        sta     CUR_TASK
+        lda     #>MAIN_TCB
+        sta     FIRST_TASK+1
+        sta     CUR_TASK+1
+        stz     HAS_WAIT
+        rts
+
+;***************************************************************
+; Stack engine
+;***************************************************************
+
+; PUSH: SV -> TOS, old TOS -> memory at DSPL-2
+PUSH:
+        sec
+        lda     DSPL
+        sbc     #2
+        sta     DSPL
+        bcs     push_skip
+        dec     DSPH
+push_skip:
+        ldy     #0
+        lda     TOSL
+        sta     (DSPL),Y
+        lda     TOSH
+        iny
+        sta     (DSPL),Y
+        lda     SVL
+        sta     TOSL
+        lda     SVH
+        sta     TOSH
+        rts
+
+; POP: TOS -> SV, NOS -> TOS, DSPL += 2
+POP:
+        lda     TOSL
+        sta     SVL
+        lda     TOSH
+        sta     SVH
+        ldy     #0
+        lda     (DSPL),Y
+        sta     TOSL
+        iny
+        lda     (DSPL),Y
+        sta     TOSH
+        clc
+        lda     DSPL
+        adc     #2
+        sta     DSPL
+        bcc     pop1
+        inc     DSPH
+pop1:
+        rts
+
+; RSPUSH: SV -> return stack (grows up)
+RSPUSH:
+        clc
+        lda     RSPL
+        adc     #2
+        sta     RSPL
+        bcc     rsp1
+        inc     RSPH
+rsp1:   ldy     #0
+        lda     SVL
+        sta     (RSPL),Y
+        iny
+        lda     SVH
+        sta     (RSPL),Y
+        rts
+
+; RSPOP: return stack top -> SV
+RSPOP:
+        ldy     #0
+        lda     (RSPL),Y
+        sta     SVL
+        iny
+        lda     (RSPL),Y
+        sta     SVH
+        sec
+        lda     RSPL
+        sbc     #2
+        sta     RSPL
+        bcs     rsp2
+        dec     RSPH
+rsp2:
+        rts
+
+;***************************************************************
+; Primitive word bodies (CFAs point here)
+;***************************************************************
+
+; --- arithmetic ---
+
+; + ( a b -- a+b )
+W_PLUS:
+        jsr     POP
+        clc
+        lda     SVL
+        adc     TOSL
+        sta     SVL
+        lda     SVH
+        adc     TOSH
+        sta     SVH
+        lda     SVL
+        sta     TOSL
+        lda     SVH
+        sta     TOSH
+        jmp     NEXT
+
+; - ( a b -- a-b )
+W_MINUS:
+        jsr     POP
+        sec
+        lda     TOSL
+        sbc     SVL
+        sta     SVL
+        lda     TOSH
+        sbc     SVH
+        sta     SVH
+        lda     SVL
+        sta     TOSL
+        lda     SVH
+        sta     TOSH
+        jmp     NEXT
+
+; NEGATE ( n -- -n )
+W_NEGATE:
+        sec
+        lda     #0
+        sbc     TOSL
+        sta     TOSL
+        lda     #0
+        sbc     TOSH
+        sta     TOSH
+        jmp     NEXT
+
+; NEGK: rts-style kernel duplicate of W_NEGATE for internal callers
+; (W_DOT). Threaded primitives end in "jmp NEXT", so code that must
+; jsr them needs an rts-terminated twin.
+NEGK:
+        sec
+        lda     #0
+        sbc     TOSL
+        sta     TOSL
+        lda     #0
+        sbc     TOSH
+        sta     TOSH
+        rts
+
+; MUL16 ( a b -- a*b )  16x16 -> 16 shift-and-add.
+; a = TOS, b = NOS. Result in TOS. Clobbers SCR1-SR6.
+W_MUL:
+        jsr     POP                 ; SV = b, TOS = a
+        lda     SVL                 ; copy both operands into SCR1..SCR4
+        sta     SCR1
+        lda     SVH
+        sta     SCR2
+        lda     TOSL
+        sta     SCR3
+        lda     TOSH
+        sta     SCR4
+        jsr     MUL16               ; SCR5/6 = SCR1/2 * SCR3/4 = b * a
+        lda     SCR5
+        sta     TOSL
+        lda     SCR6
+        sta     TOSH
+        jmp     NEXT
+
+; = ( a b -- flag )
+W_EQUAL:
+        jsr     POP
+        lda     SVL
+        cmp     TOSL
+        bne     eq_no
+        lda     SVH
+        cmp     TOSH
+        bne     eq_no
+        lda     #1
+        sta     TOSL
+        lda     #0
+        sta     TOSH
+        jmp     NEXT
+eq_no:  lda     #0
+        sta     TOSL
+        sta     TOSH
+        jmp     NEXT
+
+; < ( a b -- flag )  unsigned, a < b
+W_ULESS:
+        jsr     POP                 ; SV = b, TOS = a
+        lda     SVH
+        cmp     TOSH
+        bne     ul_high
+        lda     SVL
+        cmp     TOSL
+        bcs     ul_no               ; a >= b
+ul_yes: lda     #1
+        sta     TOSL
+        lda     #0
+        sta     TOSH
+        jmp     NEXT
+ul_high:
+        bcc     ul_yes              ; SVH < TOSH -> a < b
+ul_no:  lda     #0
+        sta     TOSL
+        sta     TOSH
+        jmp     NEXT
+
+; --- stack manipulation ---
+
+; DUP ( a -- a a )
+W_DUP:
+        lda     TOSL
+        sta     SVL
+        lda     TOSH
+        sta     SVH
+        jsr     PUSH
+        jmp     NEXT
+
+; DROP ( a -- )
+W_DROP:
+        jsr     POP
+        jmp     NEXT
+
+; SWAP ( a b -- b a )
+W_SWAP:
+        ldy     #0
+        lda     (DSPL),Y
+        sta     SVL
+        iny
+        lda     (DSPL),Y
+        sta     SVH
+        ldy     #0
+        lda     TOSL
+        sta     (DSPL),Y
+        iny
+        lda     TOSH
+        sta     (DSPL),Y
+        lda     SVL
+        sta     TOSL
+        lda     SVH
+        sta     TOSH
+        jmp     NEXT
+
+; OVER ( a b -- a b a )  duplicate the second item (NOS, at (DSPL)).
+W_OVER:
+        ldy     #0
+        lda     (DSPL),Y
+        sta     SVL
+        iny
+        lda     (DSPL),Y
+        sta     SVH
+        jsr     PUSH
+        jmp     NEXT
+
+; NIP ( a b -- b )  drop the second item.
+; Before: [.. x a b]  TOS=b, (DSPL)=a.  After DSP+=2 the NOS slot is
+; skipped, so TOS=b stays and x becomes NOS. No data move needed.
+W_NIP:
+        clc
+        lda     DSPL
+        adc     #2
+        sta     DSPL
+        bcc     nip1
+        inc     DSPH
+nip1:
+        jmp     NEXT                        ; TOS (= b) is already correct
+
+; --- memory ---
+
+; @ ( addr -- val )
+W_FETCH:
+        lda     TOSL
+        sta     JSRPL
+        lda     TOSH
+        sta     JSRPH
+        ldy     #0
+        lda     (JSRPL),Y
+        sta     TOSL
+        iny
+        lda     (JSRPL),Y
+        sta     TOSH
+        jmp     NEXT
+
+; ! ( addr v -- )
+W_STORE:
+        jsr     POP                 ; SV = v, TOS = addr
+        lda     TOSL
+        sta     JSRPL
+        lda     TOSH
+        sta     JSRPH
+        ldy     #0
+        lda     SVL                 ; v low
+        sta     (JSRPL),Y
+        iny
+        lda     SVH                 ; v high
+        sta     (JSRPL),Y
+        jsr     POP                 ; pop addr -- both cells consumed
+        jmp     NEXT
+
+; C@ ( addr -- c )
+W_CFETCH:
+        lda     TOSL
+        sta     JSRPL
+        lda     TOSH
+        sta     JSRPH
+        ldy     #0
+        lda     (JSRPL),Y
+        sta     TOSL
+        lda     #0
+        sta     TOSH
+        jmp     NEXT
+
+; C! ( addr c -- )
+W_CSTORE:
+        jsr     POP                 ; SV = c, TOS = addr
+        lda     TOSL
+        sta     JSRPL
+        lda     TOSH
+        sta     JSRPH
+        ldy     #0
+        lda     SVL                 ; c
+        sta     (JSRPL),Y
+        jsr     POP                 ; pop addr -- both cells consumed
+        jmp     NEXT
+
+; --- I/O ---
+
+; EMIT ( c -- )
+W_EMIT:
+        lda     TOSL
+        jsr     WriteCharacter
+        jsr     POP
+        jmp     NEXT
+
+; CR ( -- )
+W_CR:
+        lda     #13
+        jsr     WriteCharacter
+        jmp     NEXT
+
+; SPACE ( -- )
+W_SPACE:
+        lda     #32
+        jsr     WriteCharacter
+        jmp     NEXT
+
+; KEY ( -- c )  blocking read, echo handled by kernel
+W_KEY:
+        jsr     ReadCharacter
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH
+        jmp     NEXT
+
+; TYPE ( addr u -- )  print u characters at addr
+W_TYPE:
+        jsr     POP                 ; SV = u, TOS = addr
+        lda     TOSL
+        sta     JSRPL
+        lda     TOSH
+        sta     JSRPH               ; JSRPL/H = source address
+        ldy     #0
+ty_loop:
+        cpy     SVH
+        bne     ty_go               ; u > 255: keep going
+        cpy     SVL
+        beq     ty_done
+ty_go:  lda     (JSRPL),Y
+        jsr     WriteCharacter
+        iny
+        jmp     ty_loop
+ty_done:
+        jmp     NEXT
+
+;***************************************************************
+; Output helpers
+;***************************************************************
+
+DEBUG_EMIT:                         ; A -> debug port
+        pha
+        sta     API_PARAMS
+        lda     #FN_DEBUG_WRITE
+        sta     API_FUNCTION
+        lda     #GRP_SYSTEM
+        sta     API_COMMAND
+        jsr     WaitMessage         ; after issuing: wait for handler
+        pla
+        rts
+
+DEBUG_HEX:                          ; A -> debug port as two hex digits
+        pha
+        lsr     A
+        lsr     A
+        lsr     A
+        lsr     A                   ; high nibble
+        jsr     dbg_hex_char
+        jsr     DEBUG_EMIT
+        pla
+        and     #$0F                ; low nibble
+        jsr     dbg_hex_char
+        jsr     DEBUG_EMIT
+        rts
+dbg_hex_char:                        ; A = nibble 0-15 -> hex char (clobbers A)
+        cmp     #10
+        bcc     dbg_hex_digit
+        sec
+        sbc     #10
+        clc
+        adc     #'A'
+        rts
+dbg_hex_digit:
+        adc     #'0'
+        rts
+
+;***************************************************************
+; Numeric: UDMOD, number output, base control
+;***************************************************************
+
+; UDMOD: SV = dividend, SCR5/SCR6 = divisor (unsigned 16-bit).
+; Result: SCR1/SCR2 = remainder, SCR3/SCR4 = quotient.
+; Shift-subtract, MSB first. Clobbers CNT.
+UDMOD:
+        lda     #16
+        sta     CNT
+        lda     #0
+        sta     SCR1
+        sta     SCR2
+        sta     SCR3
+        sta     SCR4
+udm_loop:
+        asl     SVL
+        rol     SVH                 ; carry = next dividend bit
+        rol     SCR1                ; rem = rem*2 + bit
+        sec
+        lda     SCR1
+        sbc     SCR5
+        tax                         ; low result of rem-div
+        lda     SCR2
+        sbc     SCR6
+        bcc     udm_nosub           ; rem < div
+        stx     SCR1
+        sta     SCR2                ; rem -= div
+        asl     SCR3
+        rol     SCR4
+        inc     SCR3
+        bne     udm_next
+        inc     SCR4
+        bra     udm_next
+udm_nosub:
+        asl     SCR3
+        rol     SCR4
+udm_next:
+        dec     CNT
+        bne     udm_loop
+        rts
+
+; W_UDOT ( n -- )  print TOS unsigned in current BASE
+W_UDOT:
+        jsr     POP                 ; SV = value
+        lda     SVL
+        ora     SVH
+        bne     udot_nz
+        lda     #'0'
+        jsr     WriteCharacter
+        jmp     NEXT
+udot_nz:
+        lda     #0
+        sta     IDX
+udot_loop:
+        lda     BASE
+        sta     SCR5
+        lda     #0
+        sta     SCR6
+        jsr     UDMOD               ; SCR1/2 = rem, SCR3/4 = quot
+        lda     SCR3
+        sta     SVL
+        lda     SCR4
+        sta     SVH                 ; SV = quotient
+        lda     SCR1
+        cmp     #10
+        bcs     udot_letter
+        ora     #'0'
+        bra     udot_store
+udot_letter:
+        sbc     #10                ; rem-10 (0..5); C=1 (no borrow, rem>=10)
+        clc                       ; clear carry so adc adds just 'A'
+        adc     #'A'              ; 'A'+(0..5) = 'A'..'F' (ora corrupted odd digits)
+udot_store:
+        ldx     IDX
+        sta     DBGBUF,X
+        inc     IDX
+        lda     SCR3
+        ora     SCR4
+        bne     udot_loop
+        ; print digits reversed (last stored = most significant)
+udot_print:
+        ldx     IDX
+        dex
+udot_ploop:
+        lda     DBGBUF,X
+        jsr     WriteCharacter
+        dex
+        bpl     udot_ploop
+        jmp     NEXT
+
+; W_DOT ( n -- )  print TOS signed
+W_DOT:
+        lda     TOSH
+        bpl     wdot_pos
+        lda     #'-'                   ; negative: emit sign before negating
+        jsr     WriteCharacter
+        jsr     NEGK                    ; kernel negate (threaded words can't jsr)
+wdot_pos:
+        jmp     W_UDOT                ; tail-call the threaded U. (ends jmp NEXT)
+
+; W_HEX ( -- )  BASE := 16
+W_HEX:
+        lda     #16
+        sta     BASE
+        jmp     NEXT
+
+; W_DEC ( -- )  BASE := 10
+W_DEC:
+        lda     #10
+        sta     BASE
+        jmp     NEXT
+
+; W_SETBASE ( n -- )  BASE := n (min 2)
+W_SETBASE:
+        jsr     POP
+        lda     SVL
+        cmp     #2
+        bcs     wsb_ok
+        lda     #2
+wsb_ok:
+        sta     BASE
+        jmp     NEXT
+
+;***************************************************************
+; FIND -- search the dictionary for the name in NAMBUF.
+; Header: [link:2][len:1][name][cfa:2]; len bit7 = colon def.
+; Result: FNDOK=1, FCDL/FCDH = code field, FCTY = len byte
+; (bit7 set => colon). FNDOK=0 if not found.
+;***************************************************************
+FIND:
+        lda     LASTL
+        sta     HPTRL
+        lda     LASTH
+        sta     HPTRH
+find_loop:
+        lda     HPTRL
+        ora     HPTRH
+        beq     find_nf             ; walked off the end
+        ldy     #2
+        lda     (HPTRL),Y           ; len byte
+        and     #$3F                ; bits 0-5 = length (bits 6,7 = flags)
+        cmp     NAMBUF
+        bne     find_next           ; length mismatch
+        ldx     #0                  ; character index
+find_charloop:
+        cpx     NAMBUF
+        beq     find_matched
+        txa
+        clc
+        adc     #3
+        tay                         ; Y = X+3 (header name offset)
+        lda     (HPTRL),Y           ; header name[X]
+        cmp     NAMBUF+1,X          ; input name[X]
+        bne     find_next
+        inx
+        jmp     find_charloop
+find_matched:
+        ; The cfa field sits at header offset (3 + len) and holds the
+        ; 16-bit CODE address (primitive routine or colon body start).
+        ; Read that value into FCDL/FCDH -- not the field's own address.
+        ldx     NAMBUF              ; matched name length
+        txa
+        clc
+        adc     #3
+        tay                         ; Y = 3 + len = cfa field offset
+        lda     (HPTRL),Y           ; code address, low byte
+        sta     FCDL
+        iny
+        lda     (HPTRL),Y           ; code address, high byte
+        sta     FCDH
+        ldy     #2
+        lda     (HPTRL),Y
+        sta     FCTY                ; keep flag bits (bit7 colon, bit6 imm)
+        lda     #1
+        sta     FNDOK
+        rts
+find_next:
+        ldy     #0
+        lda     (HPTRL),Y
+        sta     SCR1
+        iny
+        lda     (HPTRL),Y
+        sta     SCR2
+        lda     SCR1
+        sta     HPTRL
+        lda     SCR2
+        sta     HPTRH
+        jmp     find_loop
+find_nf:
+        lda     #0
+        sta     FNDOK
+        rts
+
+;***************************************************************
+; WORDS_BUILD -- build the string " NAME1 NAME2 ... NAMEn"
+; (newest first, one space before each name) into WRDBUF, store
+; its length at WRDLEN, and return that length in A. Walks the
+; header link chain from LAST back to the first header (link ==
+; 0). Header: [link:2][len:1][name][cfa:2]; len bits 0-5 = name
+; length. Clobbers A, X, Y, HPTRL/H, IDX, SCR1-3.
+;***************************************************************
+WORDS_BUILD:
+        lda     LASTL                   ; start at the most recent header
+        sta     HPTRL
+        lda     LASTH
+        sta     HPTRH
+        ldx     #0                      ; X = WRDBUF write index
+wb_loop:
+        lda     HPTRL
+        ora     HPTRH
+        beq     wb_done                 ; walked past the first header
+        lda     #' '                    ; separator before each name
+        sta     WRDBUF,X
+        inx
+        ldy     #2
+        lda     (HPTRL),Y               ; len byte
+        and     #$3F                    ; bits 0-5 = name length
+        sta     SCR1
+        beq     wb_next                 ; length 0: no name
+        lda     #0
+        sta     IDX                     ; character index = 0
+wb_char:
+        lda     IDX
+        cmp     SCR1
+        beq     wb_next                 ; name complete
+        clc
+        adc     #3
+        tay                             ; Y = 3 + char index
+        lda     (HPTRL),Y               ; name char
+        sta     WRDBUF,X
+        inx
+        inc     IDX
+        jmp     wb_char
+wb_next:
+        ldy     #0                      ; HPTR = link (first 2 bytes)
+        lda     (HPTRL),Y
+        sta     SCR2
+        iny
+        lda     (HPTRL),Y
+        sta     SCR3
+        lda     SCR2
+        sta     HPTRL
+        lda     SCR3
+        sta     HPTRH
+        jmp     wb_loop
+wb_done:
+        txa                             ; A = total length built
+        sta     WRDLEN
+        rts
+
+;***************************************************************
+; WORDS ( -- )  print every dictionary name, newest first.
+; Builds the list into WRDBUF (WORDS_BUILD), writes it to the
+; console, then CR. Does not touch the data stack.
+;***************************************************************
+W_WORDS:
+        jsr     WORDS_BUILD             ; WRDBUF = list, WRDLEN = length
+        lda     #<WRDBUF
+        sta     JSRPL
+        lda     #>WRDBUF
+        sta     JSRPH                   ; JSRPL/H = source buffer
+        ldy     #0
+wwp_loop:
+        cpy     WRDLEN
+        beq     wwp_done
+        lda     (JSRPL),Y
+        jsr     WriteCharacter
+        iny
+        jmp     wwp_loop
+wwp_done:
+        jmp     W_CR                    ; trailing newline (tail call)
+
+;***************************************************************
+; NUMBER -- parse NAMBUF as a number in BASE into SV.
+; NUMOK=1 on success, 0 on failure. Optional leading '-'.
+;***************************************************************
+NUMBER:
+        lda     #0
+        sta     SVL
+        sta     SVH
+        lda     #0
+        sta     SGN
+        ldx     #0                  ; 0-based index into the digit area
+        lda     NAMBUF+1            ; first char
+        cmp     #'-'
+        bne     num_loop
+        lda     #1
+        sta     SGN
+        ldx     #1                  ; skip the '-'
+num_loop:
+        cpx     NAMBUF
+        bcs     num_done            ; X >= count: all digits consumed
+        lda     NAMBUF+1,X          ; digit char (X=0 -> NAMBUF[1])
+        jsr     CHAR2DIG            ; A = digit, C=1 valid / C=0 bad
+        bcc     num_fail
+        sta     DIG
+        cmp     BASE
+        bcs     num_fail            ; digit >= base: invalid
+        ; SV = SV * BASE + DIG
+        lda     SVL
+        sta     SCR1
+        lda     SVH
+        sta     SCR2
+        lda     BASE
+        sta     SCR3
+        lda     #0
+        sta     SCR4
+        jsr     MUL16               ; SCR5/6 = SV * BASE (low 16)
+        lda     SCR5
+        clc
+        adc     DIG
+        sta     SVL
+        lda     SCR6
+        adc     #0
+        sta     SVH
+        inx
+        jmp     num_loop
+num_done:
+        lda     SGN
+        beq     num_pos
+        sec
+        lda     #0
+        sbc     SVL
+        sta     SVL
+        lda     #0
+        sbc     SVH
+        sta     SVH
+num_pos:
+        lda     #1
+        sta     NUMOK
+        rts
+num_fail:
+        lda     #0
+        sta     NUMOK
+        rts
+
+; CHAR2DIG: A = character -> A = digit value, C=1 valid, C=0 invalid.
+; No side effects other than flags/A.
+CHAR2DIG:
+        cmp     #'0'
+        bcc     c2d_fail
+        cmp     #'0'+10
+        bcs     c2d_letter
+        sec
+        sbc     #'0'
+        bra     c2d_ok
+c2d_letter:
+        cmp     #'A'
+        bcc     c2d_fail
+        cmp     #'A'+26
+        bcs     c2d_fail
+        sec
+        sbc     #'A'
+        clc
+        adc     #10
+c2d_ok:
+        sec                         ; C=1: valid
+        rts
+c2d_fail:
+        clc                         ; C=0: invalid
+        rts
+
+;***************************************************************
+; MUL16: SCR1/2 * SCR3/4 -> SCR5/6 (low 16 bits). Clobbers CNT.
+;***************************************************************
+MUL16:
+        lda     #0
+        sta     SCR5
+        sta     SCR6
+        lda     #16
+        sta     CNT
+mul16_loop:
+        lda     SCR3
+        and     #1
+        beq     mul16_nadd
+        clc
+        lda     SCR5
+        adc     SCR1
+        sta     SCR5
+        lda     SCR6
+        adc     SCR2
+        sta     SCR6
+mul16_nadd:
+        asl     SCR1            ; multiplicand <<= 1
+        rol     SCR2
+        lsr     SCR3            ; multiplier >>= 1 (next bit into carry)
+        ror     SCR4
+        dec     CNT
+        bne     mul16_loop
+        rts
+
+;***************************************************************
+; Parsing: UPPER, WORD, READ_LINE, EXEC_LINE
+;***************************************************************
+
+; UPPER: A = char -> A = upper-case char (a-z -> A-Z). Clobbers nothing.
+UPPER:
+        cmp     #'a'
+        bcc     up_done
+        cmp     #'z'+1
+        bcs     up_done
+        and     #$DF
+up_done:
+        rts
+
+;***************************************************************
+; WORD: parse the next whitespace-delimited word from the TIB
+; into NAMBUF (upper-cased). Advances INOFF. NAMBUF[0]=0 means
+; end of input. TIB[0]=length, chars at TIB[1..length].
+;***************************************************************
+WORD:
+        lda     #0
+        sta     NAMBUF
+        ldy     #0                  ; Y = NAMBUF count
+        lda     INOFF
+        tax
+word_skip:                          ; skip leading spaces
+        cpx     TIBBASE
+        beq     word_skip_last      ; X == length: final character
+        bcs     word_eof            ; X > length: end of input
+        lda     TIBBASE,X
+        cmp     #' '
+        bne     word_gotstart
+        inx
+        stx     INOFF
+        jmp     word_skip
+word_skip_last:
+        ; X == length points at the LAST character of the line. It is
+        ; still valid: a non-space starts a word, a space ends parsing.
+        lda     TIBBASE,X
+        cmp     #' '
+        beq     word_eof
+        bra     word_gotstart
+word_eof:
+        sty     NAMBUF
+        rts
+word_gotstart:
+word_read:
+        cpx     TIBBASE
+        beq     word_last
+        bcs     word_done           ; X > length: end of input
+        lda     TIBBASE,X
+        cmp     #' '
+        beq     word_done
+        bra     word_store
+word_last:
+        lda     TIBBASE,X
+        cmp     #' '
+        beq     word_done
+word_store:
+        cpy     #63                   ; R1 fix: the dictionary name field
+        bcs     word_cap              ; is 6 bits (FIND masks $3F), so 63
+                                      ; chars is the max. Overflow chars are
+                                      ; dropped (INOFF still advances) instead
+                                      ; of overrunning NAMBUF into zero page.
+        jsr     UPPER
+        sta     NAMBUF+1,Y
+        iny
+word_cap:
+        inx
+        stx     INOFF
+        jmp     word_read
+word_done:
+        sty     NAMBUF
+        rts
+
+;***************************************************************
+; READ_LINE: read a console line into the TIB via the kernel
+; screen editor (ReadLine $FFEB). Result: TIB[0]=length,
+; TIB[1..length]=chars. Sets INOFF=1.
+;***************************************************************
+READ_LINE:
+        ldx     #<TIBBASE
+        ldy     #>TIBBASE
+        jsr     ReadLine
+        lda     #1 + PROMPTLEN      ; skip the prompt captured in the line
+        sta     INOFF
+        lda     TIBBASE
+        sta     TIBLEN
+        rts
+
+;***************************************************************
+; EXEC_LINE: interpret the TIB as a command line. Loops calling
+; WORD; for each word, FIND then NUMBER; execute or compile.
+;***************************************************************
+EXEC_LINE:
+        lda     #<TIBBASE
+        sta     TIBLO
+        lda     #>TIBBASE
+        sta     TIBHI
+el_loop:
+        jsr     WORD
+        lda     NAMBUF
+        beq     el_done             ; no more words
+        jsr     FIND
+        lda     FNDOK
+        beq     el_number           ; not a word: try as number
+        ; --- found in dictionary ---
+        lda     STATE
+        bne     el_compile          ; compiling: add to definition
+        ; interpret: execute now. Both primitives and colon-definition
+        ; CFAs are plain 16-bit xts: run the one in FCDL/FCDH through
+        ; the DTC trampoline (EXEC_XT); W_RETURN rts back here.
+        lda     FCTY
+        and     #$40
+        bne     el_loop             ; immediate word at interpret level: skip
+        lda     FCDL
+        sta     SVL
+        lda     FCDH
+        sta     SVH
+        jsr     EXEC_XT
+        bra     el_loop
+el_number:
+        jsr     NUMBER
+        lda     NUMOK
+        beq     el_error            ; neither word nor number
+        lda     STATE
+        bne     el_compile_num
+        ; interpret: push the number (PUSH saves the old TOS; storing
+        ; SV straight into TOS would overwrite the previous item)
+        jsr     PUSH
+        bra     el_loop
+el_error:
+        lda     #'E'
+        jsr     DEBUG_EMIT
+        bra     el_loop             ; skip the bad word
+el_done:
+        rts
+
+; --- compile path (STATE <> 0) ---
+
+; Word found while compiling: if it is immediate (bit6), execute it
+; now; otherwise compile its xt as a 2-byte cell.
+el_compile:
+        lda     FCTY
+        and     #$40
+        beq     el_comp_exec
+        lda     FCDL
+        sta     JSRPL
+        lda     FCDH
+        sta     JSRPH
+        jsr     EXEC_INDIRECT       ; compile-time execution (rts-style)
+        jmp     el_loop
+el_comp_exec:
+        lda     FCDL
+        sta     SCR1
+        lda     FCDH
+        sta     SCR2
+        jsr     COMPILE_WORD        ; [xt]
+        jmp     el_loop
+
+; Number while compiling: compile [W_LIT][value].
+el_compile_num:
+        lda     #<W_LIT
+        sta     SCR1
+        lda     #>W_LIT
+        sta     SCR2
+        jsr     COMPILE_WORD
+        lda     SVL
+        sta     SCR1
+        lda     SVH
+        sta     SCR2
+        jsr     COMPILE_WORD
+        jmp     el_loop
+
+;***************************************************************
+; EXEC_INDIRECT: trampoline -- jump to the routine whose address
+; is in JSRPL/JSRPH. The target's rts returns to our caller's
+; caller... no: jsr EXEC_INDIRECT pushed the return address, so
+; the target's rts comes back here, and we fall through.
+;***************************************************************
+EXEC_INDIRECT:
+        jmp     (JSRPL)
+
+;***************************************************************
+; DTC inner interpreter (Phase 2)
+;
+; NEXT fetches the 16-bit xt at (IPL), advances IP by 2 and jumps
+; to it. Threaded primitives end with "jmp NEXT". A colon definition's
+; CFA holds [$20,<DOCOL,>DOCOL] = "jsr DOCOL": DOCOL saves the caller's
+; IP on the Forth return stack, points IP at the first xt cell after
+; the jsr, and threads the body. W_EXIT restores IP and continues.
+;
+; EXEC_XT runs any xt from rts-style code (EXEC_LINE, self-tests):
+; IPL/IPH point at TRAMPOLINE, whose second cell is W_RETURN -- when
+; the xt chain ends, W_RETURN's rts comes back to EXEC_XT's caller.
+;***************************************************************
+
+NEXT:
+        lda     (IPL)               ; 65C02 zp-indirect: byte at [IPL:IPH]
+        sta     WL
+        ldy     #1
+        lda     (IPL),Y
+        sta     WH
+        clc
+        lda     IPL
+        adc     #2
+        sta     IPL
+        bcc     next_jmp
+        inc     IPH
+next_jmp:
+        jmp     (WL)                ; JMP ($000A): target = [WL:WH]
+
+DOCOL:
+        lda     IPL                 ; save caller's IP on the Forth
+        sta     SVL                 ; return stack (shared with the
+        lda     IPH                 ; loop frame and compiler fixups)
+        sta     SVH
+        jsr     RSPUSH
+        pla                         ; pull hardware return addr (the
+        clc                         ; byte after "jsr DOCOL" = first
+        adc     #1                  ; threaded xt in the colon body)
+        sta     IPL
+        pla
+        adc     #0
+        sta     IPH
+        jmp     NEXT
+
+W_EXIT:
+        jsr     RSPOP             ; SV = caller's IP
+        lda     SVL
+        sta     IPL
+        lda     SVH
+        sta     IPH
+        jmp     NEXT
+
+; W_LIT ( -- n )  push the 16-bit literal that follows in the body
+W_LIT:
+        lda     (IPL)               ; low byte of the literal
+        sta     SVL
+        ldy     #1
+        lda     (IPL),Y
+        sta     SVH
+        clc
+        lda     IPL
+        adc     #2
+        sta     IPL
+        bcc     wl1
+        inc     IPH
+wl1:    jsr     PUSH
+        jmp     NEXT
+
+; W_BRANCH ( -- )  jump to the 16-bit target that follows in the body
+W_BRANCH:
+        lda     (IPL)
+        sta     WL
+        ldy     #1
+        lda     (IPL),Y
+        sta     WH
+        lda     WL
+        sta     IPL
+        lda     WH
+        sta     IPH
+        jmp     NEXT
+
+; W_0BRANCH ( f -- )  if TOS == 0 (popped), jump to the target that
+; follows in the body; otherwise skip the target cell.
+W_0BRANCH:
+        jsr     POP                 ; SV = TOS
+        lda     SVL
+        ora     SVH
+        beq     w0b_taken
+        clc
+        lda     IPL
+        adc     #2                  ; skip the target word
+        sta     IPL
+        bcc     w0b1
+        inc     IPH
+w0b1:   jmp     NEXT
+w0b_taken:
+        jmp     W_BRANCH            ; IP still points at the target
+
+; W_LOOP_R: close a DO...LOOP. Increment the index at (RSPL) and
+; compare with the limit at (RSPL-2). Not equal -> fall through to
+; the [W_BRANCH][target] cells that follow this xt (NEXT picks up
+; W_BRANCH, which jumps back to the body start). Equal -> pop the
+; 4-byte loop frame, skip those two cells and continue.
+W_LOOP_R:
+        sec
+        lda     RSPL
+        sbc     #2
+        sta     SCRPTL
+        lda     RSPH
+        sbc     #0
+        sta     SCRPTH              ; SCRPT -> limit cell
+        ldy     #0
+        lda     (SCRPTL),Y
+        sta     SCR5                ; limit low
+        iny
+        lda     (SCRPTL),Y
+        sta     SCR6                ; limit high
+        ; increment the index at (RSPL)
+        ldy     #0
+        lda     (RSPL),Y
+        clc
+        adc     #1
+        sta     SCR3
+        bcc     wlr_hi
+        iny
+        lda     (RSPL),Y
+        clc
+        adc     #0
+        sta     SCR4
+        bra     wlr_stoi
+wlr_hi:
+        iny
+        lda     (RSPL),Y
+        sta     SCR4
+wlr_stoi:
+        ldy     #0
+        lda     SCR3
+        sta     (RSPL),Y
+        iny
+        lda     SCR4
+        sta     (RSPL),Y
+        ; index == limit ?
+        lda     SCR3
+        cmp     SCR5
+        bne     wlr_jump
+        lda     SCR4
+        cmp     SCR6
+        beq     wlr_exit
+wlr_jump:
+        jmp     NEXT                ; fall through: [W_BRANCH][target]
+wlr_exit:
+        sec
+        lda     RSPL
+        sbc     #4
+        sta     RSPL
+        bcs     wlr_ex1
+        dec     RSPH
+wlr_ex1:
+        clc
+        lda     IPL
+        adc     #4                  ; skip [W_BRANCH][target]
+        sta     IPL
+        bcc     wlr_ex2
+        inc     IPH
+wlr_ex2:
+        jmp     NEXT
+
+;---------------------------------------------------------------;
+; Phase 3: timer helper and core dictionary words.
+;---------------------------------------------------------------;
+
+; GET_MS: SV = system timer in milliseconds (16-bit, wraps).
+; Neo6502 kernel group 1 function 1 returns the 32-bit 100Hz tick
+; count (10ms/tick) in API_PARAMS+0..3. Take the low 16 bits and
+; convert: ms = ticks*10 = (ticks<<3) + (ticks<<1).
+GET_MS:
+        ; API order matters: the emulator dispatches synchronously on
+        ; the write to API_COMMAND ($FF00), so FUNCTION (and any params)
+        ; must be set BEFORE the command byte, or the handler fires with
+        ; the previous message's stale function/params.
+        lda     #1                        ; function 1: read 100Hz timer
+        sta     API_FUNCTION
+        lda     #GRP_SYSTEM
+        sta     API_COMMAND               ; command last: triggers dispatch
+        jsr     WaitMessage
+        ldy     #0
+        lda     API_PARAMS,Y              ; ticks low
+        sta     SCR1
+        iny
+        lda     API_PARAMS,Y              ; ticks high
+        sta     SCR2
+        lda     SCR1
+        sta     SCR3                      ; unshifted copy of ticks
+        lda     SCR2
+        sta     SCR4
+        asl     SCR1
+        rol     SCR2                      ; ticks * 2
+        asl     SCR1
+        rol     SCR2                      ; ticks * 4
+        asl     SCR1
+        rol     SCR2                      ; ticks * 8
+        asl     SCR3
+        rol     SCR4                      ; ticks * 2 (from the copy)
+        clc
+        lda     SCR1
+        adc     SCR3
+        sta     SVL
+        lda     SCR2
+        adc     SCR4
+        sta     SVH
+        rts
+
+; MS? ( -- u ): current system time in milliseconds.
+W_MSQ:
+        jsr     GET_MS
+        jsr     PUSH
+        jmp     NEXT
+
+; ' ( -- xt ): parse the next word and push its execution token.
+W_TICK:
+        jsr     WORD
+        lda     NAMBUF
+        beq     wt_nf                     ; no name: error
+        jsr     FIND
+        lda     FNDOK
+        beq     wt_nf                     ; unknown word: error
+        lda     FCDL
+        sta     SVL
+        lda     FCDH
+        sta     SVH
+        jsr     PUSH
+        jmp     NEXT
+wt_nf:
+        lda     #'E'
+        jsr     DEBUG_EMIT
+        jmp     NEXT
+
+; HERE ( -- addr ): next free dictionary byte.
+W_HERE:
+        lda     DPL
+        sta     SVL
+        lda     DPH
+        sta     SVH
+        jsr     PUSH
+        jmp     NEXT
+
+; ALLOT ( n -- ): allocate n bytes of dictionary space.
+W_ALLOT:
+        jsr     POP                     ; SV = n
+        clc
+        lda     DPL
+        adc     SVL
+        sta     DPL
+        lda     DPH
+        adc     SVH
+        sta     DPH
+        jmp     NEXT
+
+; DOVAR: code field of a VARIABLE. Entered via "jsr DOVAR" from
+; its CFA; pushes the address of the data area (the bytes right
+; after the jsr) on the data stack, then resumes threading.
+DOVAR:
+        pla
+        clc
+        adc     #1                      ; first data byte after the jsr
+        sta     SVL
+        pla
+        adc     #0
+        sta     SVH
+        jsr     PUSH
+        jmp     NEXT
+
+; VARIABLE: parse a name, create a header whose code field is
+; "jsr DOVAR", followed by 2 zero bytes of storage.
+W_VAR:
+        jsr     WORD
+        lda     NAMBUF
+        bne     wv_cont
+        jmp     NEXT                    ; no name: abort
+wv_cont:
+        ; SCRPT = header start (DP)
+        lda     DPL
+        sta     SCRPTL
+        lda     DPH
+        sta     SCRPTH
+        ldy     #0
+        lda     LASTL
+        sta     (SCRPTL),Y
+        iny
+        lda     LASTH
+        sta     (SCRPTL),Y
+        iny
+        lda     NAMBUF                  ; plain length (no flags)
+        sta     (SCRPTL),Y
+        iny
+        ldx     #0
+wv_name:
+        cpx     NAMBUF
+        bcs     wv_name_done
+        lda     NAMBUF+1,X
+        sta     (SCRPTL),Y
+        iny
+        inx
+        jmp     wv_name
+wv_name_done:
+        ; CFA = SCRPT + Y + 2 (start of the jsr DOVAR sequence)
+        tya
+        clc
+        adc     #2
+        tax
+        txa
+        clc
+        adc     SCRPTL
+        sta     SCR1
+        lda     SCRPTH
+        bcc     wv_hi
+        inc     A
+wv_hi:
+        sta     SCR2                    ; SCR1:SCR2 = CFA
+        ; store CFA into the cfa field at (SCRPT),Y
+        lda     SCR1
+        sta     (SCRPTL),Y
+        iny
+        lda     SCR2
+        sta     (SCRPTL),Y
+        iny                             ; Y = CFA offset
+        ; write "jsr DOVAR" at the CFA: [$20,<DOVAR,>DOVAR]
+        lda     #$20
+        sta     (SCRPTL),Y
+        iny
+        lda     #<DOVAR
+        sta     (SCRPTL),Y
+        iny
+        lda     #>DOVAR
+        sta     (SCRPTL),Y
+        iny                             ; Y = CFA + 3
+        ; DP := CFA + 3 (start of the 2-byte data area)
+        tya
+        clc
+        adc     SCRPTL
+        sta     DPL
+        lda     SCRPTH
+        bcc     wv_dp1
+        inc     A
+wv_dp1:
+        sta     DPH
+        ; LAST := header start
+        lda     SCRPTL
+        sta     LASTL
+        lda     SCRPTH
+        sta     LASTH
+        ; data area: 2 zero bytes at DP, DP += 2
+        ; (DPL/H live on page 3: route the indexed store via SCRPT)
+        lda     DPL
+        sta     SCRPTL
+        lda     DPH
+        sta     SCRPTH
+        ldy     #0
+        lda     #0
+        sta     (SCRPTL),Y
+        iny
+        sta     (SCRPTL),Y
+        clc
+        lda     DPL
+        adc     #2
+        sta     DPL
+        bcc     wv_done
+        inc     DPH
+wv_done:
+        jmp     NEXT
+
+; >R ( n -- ): move TOS to the return stack.
+W_TO_R:
+        jsr     POP                     ; SV = TOS
+        jsr     RSPUSH                  ; push on the Forth RS
+        jmp     NEXT
+
+; R> ( -- n ): move the top of the return stack to TOS.
+W_FROM_R:
+        jsr     RSPOP                   ; SV = RS top
+        lda     SVL
+        sta     TOSL
+        lda     SVH
+        sta     TOSH
+        jmp     NEXT
+
+; I ( n -- n ): the DO..LOOP index (top of the loop frame).
+W_I:
+        ldy     #0
+        lda     (RSPL),Y
+        sta     SVL
+        iny
+        lda     (RSPL),Y
+        sta     SVH
+        jsr     PUSH
+        jmp     NEXT
+
+;***************************************************************
+; Phase 4: cooperative multitasking
+;***************************************************************
+
+; PAUSE ( -- ): yield immediately. Pushes a 0 dummy cell (the
+; resume-time POP in load_context needs one cell under TOS) and
+; falls through into W_MS, which suspends the task for 0 ms --
+; i.e. wake_at = now, so the task is immediately eligible again.
+W_PAUSE:
+        stz     SVL
+        stz     SVH
+        jsr     PUSH                ; push 0
+        ; fall through to W_MS
+
+; MS ( n -- ): suspend current task for n ms, switch to highest-
+; priority ready task. wake_at = now + n is stored in the TCB;
+; n itself is consumed here -- it is NOT left on the data stack.
+; The 0 pushed by PAUSE (and the cell below MS's n) stays cached
+; in TOS/mem[DSP] and is restored by load_context's POP, so the
+; suspended task resumes with the same stack depth it yielded at.
+W_MS:
+        jsr     GET_MS              ; SV = now
+        clc
+        lda     SVL
+        adc     TOSL                ; wake_at = now + n
+        ldy     #TCB_WAKE
+        sta     (CUR_TASK),Y
+        lda     SVH
+        adc     TOSH
+        iny
+        sta     (CUR_TASK),Y
+
+        ; Save context (n in TOS is consumed; DSP already points to next item)
+        lda     IPL
+        sta     SVL
+        lda     IPH
+        sta     SVH
+        jsr     RSPUSH              ; push IP onto Return Stack
+
+        ldy     #TCB_RSP
+        lda     RSPL
+        sta     (CUR_TASK),Y
+        iny
+        lda     RSPH
+        sta     (CUR_TASK),Y
+
+        ldy     #TCB_DSP
+        lda     DSPL
+        sta     (CUR_TASK),Y
+        iny
+        lda     DSPH
+        sta     (CUR_TASK),Y
+
+; --- inline cooperative scheduler ---------------------------------
+; Runs to completion inside W_MS (never yields itself). Scans the
+; priority-sorted TCB list from the head; the first task that is
+; time-ready AND semaphore-ready gets load_context'd. If none is
+; ready: with a future timer pending, sleep until the earliest
+; wake_at (FWAKE); otherwise (all blocked on semaphores) re-poll.
+sched_start:
+        jsr     GET_MS
+        lda     SVL
+        sta     NOWL
+        lda     SVH
+        sta     NOWH
+        lda     FIRST_TASK
+        sta     CUR_TASK
+        lda     FIRST_TASK+1
+        sta     CUR_TASK+1
+        stz     HAS_WAIT            ; Sleep Guard: no future timer seen yet
+
+sched_loop:
+        ; 1. Wrap-safe time eligibility: (int16)(now - wake_at) >= 0
+        ldy     #TCB_WAKE
+        sec
+        lda     NOWL
+        sbc     (CUR_TASK),Y
+        iny
+        lda     NOWH
+        sbc     (CUR_TASK),Y
+        bmi     sched_not_time      ; bit 7 set => now < wake_at (not ready)
+
+        ; 2. Semaphore eligibility: sem == 0 OR *sem != 0
+        ldy     #TCB_SEM
+        lda     (CUR_TASK),Y
+        sta     SCR1
+        iny
+        lda     (CUR_TASK),Y
+        sta     SCR2
+        ora     SCR1
+        beq     load_context        ; sem == 0 -> ready!
+        lda     (SCR1)              ; dereference *sem (low byte)
+        ldy     #1
+        ora     (SCR1),Y            ; OR high byte
+        bne     load_context        ; *sem != 0 -> ready!
+        bra     sched_next          ; blocked on semaphore only (do not update FWAKE)
+
+sched_not_time:
+        ; Task is waiting on a future wake_at; track earliest wake_at
+        lda     HAS_WAIT
+        beq     sched_set_fwake
+        ldy     #TCB_WAKE
+        sec
+        lda     (CUR_TASK),Y
+        sbc     FWAKE_L
+        iny
+        lda     (CUR_TASK),Y
+        sbc     FWAKE_H
+        bpl     sched_next          ; task->wake_at >= FWAKE
+sched_set_fwake:
+        ldy     #TCB_WAKE
+        lda     (CUR_TASK),Y
+        sta     FWAKE_L
+        iny
+        lda     (CUR_TASK),Y
+        sta     FWAKE_H
+        lda     #1
+        sta     HAS_WAIT
+
+sched_next:
+        ldy     #TCB_NEXT
+        lda     (CUR_TASK),Y
+        sta     SCR1
+        iny
+        lda     (CUR_TASK),Y
+        sta     SCR2
+        ora     SCR1
+        beq     sched_sleep         ; end of list: no tasks ready
+        lda     SCR1
+        sta     CUR_TASK
+        lda     SCR2
+        sta     CUR_TASK+1
+        bra     sched_loop
+
+sched_sleep:
+        lda     HAS_WAIT
+        bne     sched_wait_loop
+        jmp     sched_start         ; all tasks blocked on semaphores: re-poll
+sched_wait_loop:
+        jsr     GET_MS              ; poll Neo6502 timer until now >= FWAKE
+        sec
+        lda     SVL
+        sbc     FWAKE_L
+        lda     SVH
+        sbc     FWAKE_H
+        bmi     sched_wait_loop
+        jmp     sched_start
+
+load_context:
+        ldy     #TCB_DSP
+        lda     (CUR_TASK),Y
+        sta     DSPL
+        iny
+        lda     (CUR_TASK),Y
+        sta     DSPH
+        jsr     POP                 ; restore cached TOS
+
+        ldy     #TCB_RSP
+        lda     (CUR_TASK),Y
+        sta     RSPL
+        iny
+        lda     (CUR_TASK),Y
+        sta     RSPH
+        jsr     RSPOP               ; restore IP
+        lda     SVL
+        sta     IPL
+        lda     SVH
+        sta     IPH
+        jmp     NEXT
+
+; W_TASK_HALT: end of a task's trampoline ([xt][W_TASK_HALT]).
+; The task is finished: unlink CUR_TASK from the list, then yield
+; (wake=now) so the scheduler picks the next ready task. The saved
+; IP is never used again - this task will not be re-selected.
+W_TASK_HALT:
+        ; If CUR is the head, unlink it directly: the walk below
+        ; looks for a node whose ->next is CUR, and the head has
+        ; no such node (it is only referenced from FIRST_TASK), so
+        ; without this check a head task would never be removed and
+        ; would be re-selected with a stale (tramp+4) IP.
+        lda     CUR_TASK
+        cmp     FIRST_TASK
+        bne     ht_walk
+        ldy     #TCB_NEXT
+        lda     (CUR_TASK),Y
+        sta     FIRST_TASK
+        iny
+        lda     (CUR_TASK),Y
+        sta     FIRST_TASK+1
+        bra     ht_yield
+ht_walk:
+        lda     FIRST_TASK
+        sta     TMP_TASK
+        lda     FIRST_TASK+1
+        sta     TMP_TASK+1
+ht_loop:
+        ldy     #TCB_NEXT
+        lda     (TMP_TASK),Y
+        sta     SCR1
+        iny
+        lda     (TMP_TASK),Y
+        sta     SCR2                ; SCR1/2 = TMP->next
+        ora     SCR1
+        beq     ht_yield            ; not in list (already removed): just yield
+        lda     SCR1
+        cmp     CUR_TASK
+        bne     ht_next
+        lda     SCR2
+        cmp     CUR_TASK+1
+        bne     ht_next
+        ; found CUR after TMP: splice it out (mid-list case)
+        ldy     #TCB_NEXT
+        lda     (CUR_TASK),Y
+        sta     SCR3
+        iny
+        lda     (CUR_TASK),Y
+        sta     SCR4                ; SCR3/4 = CUR->next
+        ldy     #TCB_NEXT
+        lda     SCR3
+        sta     (TMP_TASK),Y
+        iny
+        lda     SCR4
+        sta     (TMP_TASK),Y
+        bra     ht_yield
+ht_next:
+        lda     SCR1
+        sta     TMP_TASK
+        lda     SCR2
+        sta     TMP_TASK+1
+        jmp     ht_loop
+ht_yield:
+        stz     TOSL
+        stz     TOSH
+        jmp     W_MS
+
+; W_CREATE_TASK ( xt -- task_addr ): allocate and initialize a 108-byte
+; TCB plus a 4-byte trampoline [xt][W_TASK_HALT] at DP.
+W_CREATE_TASK:
+        jsr     POP                 ; SV = xt
+        lda     DPL                 ; task_addr = DP
+        sta     SCR1
+        lda     DPH
+        sta     SCR2
+        clc
+        lda     DPL
+        adc     #<TCB_SIZE
+        sta     DPL
+        lda     DPH
+        adc     #>TCB_SIZE
+        sta     DPH
+        ; zero TCB_WAKE(0,1), TCB_SEM(2,3), TCB_NEXT(4,5)
+        ldy     #0
+        lda     #0
+        sta     (SCR1),Y
+        iny
+        sta     (SCR1),Y
+        iny
+        sta     (SCR1),Y
+        iny
+        sta     (SCR1),Y
+        iny
+        sta     (SCR1),Y
+        iny
+        sta     (SCR1),Y
+        iny                         ; Y = 6
+        ; TCB_PRIO(6,7) = 10
+        lda     #10
+        sta     (SCR1),Y
+        iny
+        lda     #0
+        sta     (SCR1),Y
+        iny                         ; Y = 8
+        ; data stack dummy: 0 cell at task+74, TCB_DSP = task+74
+        clc
+        lda     SCR1
+        adc     #74
+        sta     SCR3
+        lda     SCR2
+        adc     #0
+        sta     SCR4
+        ldy     #0
+        lda     #0
+        sta     (SCR3),Y
+        iny
+        sta     (SCR3),Y            ; dummy 0 at task+74..75
+        ldy     #TCB_DSP
+        lda     SCR3
+        sta     (SCR1),Y
+        iny
+        lda     SCR4
+        sta     (SCR1),Y            ; TCB_DSP = task+74
+        ; trampoline at the post-TCB DP: [xt][W_TASK_HALT]
+        lda     DPL
+        sta     SCR5
+        lda     DPH
+        sta     SCR6
+        clc
+        lda     DPL
+        adc     #4
+        sta     DPL
+        lda     DPH
+        adc     #0
+        sta     DPH
+        ldy     #0
+        lda     SVL
+        sta     (SCR5),Y            ; trampoline cell 0: xt
+        iny
+        lda     SVH
+        sta     (SCR5),Y
+        iny
+        lda     #<W_TASK_HALT       ; trampoline cell 1: end-of-task
+        sta     (SCR5),Y
+        iny
+        lda     #>W_TASK_HALT
+        sta     (SCR5),Y
+        ; Initial return stack (doc 4.3 step 5): store the
+        ; trampoline address at task+TCB_RS_BOT+2 and point
+        ; TCB_RSP at that cell. load_context's RSPOP then
+        ; loads IPL with the TRAMPOLINE address, so NEXT
+        ; reads cell 0 (the task's xt) and jumps into the
+        ; task body; RSP lands on task+TCB_RS_BOT (+76), the
+        ; empty-stack top, and the first nested RSPUSH reuses
+        ; the consumed trampoline-copy cell at +78. (Setting
+        ; TCB_RSP = tramp+2 instead would make RSPOP load
+        ; IPL with W_TASK_HALT's CODE address - the xt cell
+        ; would never execute.)
+        clc
+        lda     SCR1
+        adc     #(TCB_RS_BOT+2)
+        sta     SCR3
+        lda     SCR2
+        adc     #0
+        sta     SCR4                ; SCR3/4 = task+78
+        ldy     #TCB_RS_BOT+2
+        lda     SCR5
+        sta     (SCR1),Y            ; mem[task+78] = tramp_addr
+        iny
+        lda     SCR6
+        sta     (SCR1),Y
+        ldy     #TCB_RSP
+        lda     SCR3
+        sta     (SCR1),Y            ; TCB_RSP = task+78
+        iny
+        lda     SCR4
+        sta     (SCR1),Y
+        ; result: overwrite TOS (the cell below xt, left by the
+        ; initial POP) with task_addr -> ( xt -- task_addr )
+        lda     SCR1
+        sta     TOSL
+        lda     SCR2
+        sta     TOSH
+        jmp     NEXT
+
+; ADD_TASK ( task_addr -- ): insert the task into the priority-
+; sorted list (lower prio value = runs first). Head-insert when
+; the new task is at least as good as the head; otherwise walk to
+; the first node whose next->prio >= new->prio and splice in
+; front of it (stable: equal priorities keep list order).
+W_ADD_TASK:
+        jsr     POP                 ; SV = new_task
+        lda     FIRST_TASK
+        ora     FIRST_TASK+1
+        beq     at_head             ; list empty -> insert at head
+
+        ; Compare new_task->priority <= FIRST_TASK->priority
+        ldy     #TCB_PRIO
+        lda     (FIRST_TASK),Y
+        sta     SCR1
+        iny
+        lda     (FIRST_TASK),Y
+        sta     SCR2
+        ldy     #TCB_PRIO
+        lda     (SVL),Y
+        cmp     SCR1
+        iny
+        lda     (SVL),Y
+        sbc     SCR2
+        bcc     at_head             ; new < first
+        bne     at_walk             ; new > first
+        ; check equality (new == first)
+        ldy     #TCB_PRIO
+        lda     (SVL),Y
+        cmp     SCR1
+        beq     at_head
+
+at_walk:
+        lda     FIRST_TASK
+        sta     TMP_TASK
+        lda     FIRST_TASK+1
+        sta     TMP_TASK+1
+at_loop:
+        ldy     #TCB_NEXT
+        lda     (TMP_TASK),Y
+        sta     SCR3
+        iny
+        lda     (TMP_TASK),Y
+        sta     SCR4                ; SCR3/4 = t->next_task
+        ora     SCR3
+        beq     at_splice           ; end of list
+
+        ; Check if t->next_task->priority < new_task->priority
+        ; 16-bit subtract with carry chain: C=1 (bcs) <=> next >= new
+        ldy     #TCB_PRIO
+        lda     (SCR3),Y
+        sec
+        sbc     (SVL),Y             ; (t->next->prio - new->prio)
+        iny
+        lda     (SCR3),Y
+        sbc     (SVL),Y
+        bcs     at_splice           ; t->next->prio >= new->prio -> insert here
+
+        lda     SCR3
+        sta     TMP_TASK
+        lda     SCR4
+        sta     TMP_TASK+1
+        bra     at_loop
+
+at_splice:
+        ; new_task->next_task = t->next_task (SCR3/4)
+        ldy     #TCB_NEXT
+        lda     SCR3
+        sta     (SVL),Y
+        iny
+        lda     SCR4
+        sta     (SVL),Y
+        ; t->next_task = new_task
+        ldy     #TCB_NEXT
+        lda     SVL
+        sta     (TMP_TASK),Y
+        iny
+        lda     SVH
+        sta     (TMP_TASK),Y
+        jmp     NEXT
+
+at_head:
+        ldy     #TCB_NEXT
+        lda     FIRST_TASK
+        sta     (SVL),Y
+        iny
+        lda     FIRST_TASK+1
+        sta     (SVL),Y
+        lda     SVL
+        sta     FIRST_TASK
+        lda     SVH
+        sta     FIRST_TASK+1
+        jmp     NEXT
+
+;---------------------------------------------------------------;
+; EXEC_XT trampoline: run the xt in SVL/SVH, rts back to the
+; caller of EXEC_XT (via W_RETURN in the trampoline).
+;---------------------------------------------------------------;
+EXEC_XT:
+        lda     SVL
+        sta     XTSL
+        lda     SVH
+        sta     XTSL+1
+        lda     #<TRAMPOLINE
+        sta     IPL
+        lda     #>TRAMPOLINE
+        sta     IPH
+        jmp     NEXT                ; W_RETURN's rts comes back here
+
+TRAMPOLINE:
+XTSL:   .word 0                     ; cell 0: the xt to execute
+        .word W_RETURN              ; cell 1: return-to-caller primitive
+
+W_RETURN:
+        rts                         ; back to EXEC_XT's caller
+
+;***************************************************************
+; Compiler helpers
+;***************************************************************
+
+; COMPILE_WORD: compile the 16-bit xt in SCR1/SCR2 at DP, DP += 2.
+; Clobbers Y. Uses SCRPTL/SCRPTH.
+COMPILE_WORD:
+        lda     DPL
+        sta     SCRPTL
+        lda     DPH
+        sta     SCRPTH
+        ldy     #0
+        lda     SCR1
+        sta     (SCRPTL),Y
+        iny
+        lda     SCR2
+        sta     (SCRPTL),Y
+        clc
+        lda     DPL
+        adc     #2
+        sta     DPL
+        bcc     cw1
+        inc     DPH
+cw1:
+        rts
+
+; PATCH_DP: write DP (low,high) into the word at SCRPTL+2.
+; SCRPTL points at a branch xt cell (W_0BRANCH/W_BRANCH); its
+; 2-byte operand target word follows the xt.
+PATCH_DP:
+        ldy     #2
+        lda     DPL
+        sta     (SCRPTL),Y
+        iny
+        lda     DPH
+        sta     (SCRPTL),Y
+        rts
+
+;***************************************************************
+; Compiler words (all IMMEDIATE -- executed at compile time).
+; Header len byte: bit7 = colon flag, bit6 = immediate.
+;***************************************************************
+
+; W_IF: compile [W_0BRANCH][placeholder]; push the 0BRANCH cell
+; address for THEN/ELSE to patch.
+W_IF:
+        lda     DPL
+        sta     SCRPTL
+        lda     DPH
+        sta     SCRPTH            ; remember the 0BRANCH cell to patch
+        lda     #<W_0BRANCH
+        sta     SCR1
+        lda     #>W_0BRANCH
+        sta     SCR2
+        jsr     COMPILE_WORD       ; [W_0BRANCH]
+        lda     SCRPTL             ; the 0BRANCH xt cell -- COMPILE_WORD
+        sta     SVL                ; clobbers SCRPT on the next call, so
+        lda     SCRPTH             ; stash it now (PATCH_DP needs the xt
+        sta     SVH                ; cell, not the placeholder)
+        lda     #0
+        sta     SCR1
+        sta     SCR2
+        jsr     COMPILE_WORD       ; [placeholder target]
+        ; push the 0BRANCH xt cell onto the return stack (fixup stack)
+        jsr     RSPUSH
+        rts
+
+; W_ELSE: patch the pending IF target to here, then compile
+; [W_BRANCH][placeholder] and push the branch cell for THEN.
+W_ELSE:
+        jsr     RSPOP             ; SV = pending IF cell address
+        lda     SVL
+        sta     SCRPTL
+        lda     SVH
+        sta     SCRPTH
+        jsr     PATCH_DP          ; IF target = here (start of ELSE body)
+        lda     #<W_BRANCH
+        sta     SCR1
+        lda     #>W_BRANCH
+        sta     SCR2
+        jsr     COMPILE_WORD       ; [W_BRANCH]
+        lda     SCRPTL             ; the W_BRANCH xt cell (COMPILE_WORD
+        sta     SVL                ; clobbers SCRPT below) -- stash now
+        lda     SCRPTH
+        sta     SVH
+        lda     #0
+        sta     SCR1
+        sta     SCR2
+        jsr     COMPILE_WORD       ; [placeholder target]
+        jsr     RSPUSH             ; push the W_BRANCH xt cell for THEN
+        rts
+
+; W_THEN: patch the pending branch target(s) to here.
+; Pops one fixup address per pending branch. IF and ELSE each
+; leave one entry, so we pop until... simplest: pop one and patch.
+; (Nested IF/ELSE handled by the fixup stack discipline.)
+W_THEN:
+        jsr     RSPOP             ; SV = cell address to patch
+        lda     SVL
+        sta     SCRPTL
+        lda     SVH
+        sta     SCRPTH
+        jsr     PATCH_DP
+        rts
+
+; W_BEGIN: push current DP (loop start) onto the fixup stack.
+W_BEGIN:
+        lda     DPL
+        sta     SVL
+        lda     DPH
+        sta     SVH
+        jsr     RSPUSH
+        rts
+
+; W_UNTIL: compile [W_0BRANCH][target = BEGIN position] (backward).
+W_UNTIL:
+        jsr     RSPOP             ; SV = BEGIN position
+        lda     SVL
+        sta     SCR3
+        lda     SVH
+        sta     SCR4              ; SCR3/4 = backward target
+        lda     #<W_0BRANCH
+        sta     SCR1
+        lda     #>W_0BRANCH
+        sta     SCR2
+        jsr     COMPILE_WORD       ; [W_0BRANCH]
+        lda     SCR3
+        sta     SCR1
+        lda     SCR4
+        sta     SCR2
+        jsr     COMPILE_WORD       ; [target]
+        rts
+
+; W_DO_C ( compile-time "DO" ): compile [W_DO_R]; push the position
+; after it as LOOP's branch-back target.
+W_DO_C:
+        lda     #<W_DO_R
+        sta     SCR1
+        lda     #>W_DO_R
+        sta     SCR2
+        jsr     COMPILE_WORD       ; [W_DO_R]
+        ; LOOP's branch-back target = DP (cell after DO)
+        lda     DPL
+        sta     SVL
+        lda     DPH
+        sta     SVH
+        jsr     RSPUSH
+        rts
+
+; W_LOOP_C ( compile-time "LOOP" ): compile
+; [W_LOOP_R][W_BRANCH][target]; pop target (pushed by DO).
+W_LOOP_C:
+        jsr     RSPOP             ; SV = loop-back target
+        lda     SVL
+        sta     SCR3
+        lda     SVH
+        sta     SCR4              ; SCR3/4 = target
+        lda     #<W_LOOP_R
+        sta     SCR1
+        lda     #>W_LOOP_R
+        sta     SCR2
+        jsr     COMPILE_WORD       ; [W_LOOP_R]
+        lda     #<W_BRANCH
+        sta     SCR1
+        lda     #>W_BRANCH
+        sta     SCR2
+        jsr     COMPILE_WORD       ; [W_BRANCH]
+        lda     SCR3
+        sta     SCR1
+        lda     SCR4
+        sta     SCR2
+        jsr     COMPILE_WORD       ; [target]
+        rts
+
+; W_DO_R ( runtime DO ): ( n1 n2 -- ) n1=limit (NOS), n2=index (TOS).
+; Pops both from the data stack; pushes limit then index onto the
+; return stack (index on top, at (RSPL)).
+W_DO_R:
+        jsr     POP               ; SV = index (n2), TOS = limit (n1)
+        lda     SVL
+        sta     SCR1
+        lda     SVH
+        sta     SCR2              ; save index
+        jsr     POP               ; SV = limit (n1), both data slots gone
+        jsr     RSPUSH            ; push limit
+        lda     SCR1
+        sta     SVL
+        lda     SCR2
+        sta     SVH
+        jsr     RSPUSH            ; push index (top)
+        jmp     NEXT
+
+; W_SEMI ( ; ): compile [W_EXIT], STATE := 0.
+W_SEMI:
+        lda     #<W_EXIT
+        sta     SCR1
+        lda     #>W_EXIT
+        sta     SCR2
+        jsr     COMPILE_WORD
+        lda     #0
+        sta     STATE
+        rts
+
+;***************************************************************
+; W_COLON ( : ): the name was already parsed into NAMBUF by the
+; caller. Create a dictionary header at DP:
+;   [link=LAST:2][len|$80:1][name][cfa:2]
+; then write the 3-byte "jsr DOCOL" ($20,<DOCOL,>DOCOL) at the CFA
+; and set STATE=1; threaded xt cells follow from CFA+3.
+; Guarded: does nothing if already compiling (STATE<>0).
+; Executed at interpret level via the trampoline, so it ends jmp NEXT.
+;***************************************************************
+W_COLON:
+        lda     STATE
+        bne     wc_abort            ; nested definition: ignore
+        jsr     WORD                ; parse the new word's name
+        lda     NAMBUF
+        beq     wc_abort            ; no name given: abort
+        jmp     wc_cont
+wc_abort:                           ; kept close: the body below is >127 bytes
+        jmp     NEXT
+wc_cont:
+        lda     DPL
+        sta     SCRPTL
+        lda     DPH
+        sta     SCRPTH              ; SCRPT = header start
+        ldy     #0
+        lda     LASTL
+        sta     (SCRPTL),Y
+        iny
+        lda     LASTH
+        sta     (SCRPTL),Y
+        iny
+        lda     NAMBUF
+        ora     #$80                ; colon flag
+        sta     (SCRPTL),Y
+        iny
+        ldx     #0                  ; 0-based index into the name
+wc_name:
+        cpx     NAMBUF
+        bcs     wc_name_done        ; X >= count: all name chars copied
+        lda     NAMBUF+1,X          ; X=0 -> NAMBUF[1] (first char)
+        sta     (SCRPTL),Y
+        iny
+        inx
+        jmp     wc_name
+wc_name_done:
+        ; Y = 3 + count = offset of the cfa field.
+        ; CFA (code start) = SCRPT + (Y + 2).
+        tya
+        clc
+        adc     #2
+        tax                         ; X = Y + 2 = CFA offset
+        txa
+        clc
+        adc     SCRPTL
+        sta     SCR1                ; CFA low
+        lda     SCRPTH
+        bcc     wc_hi
+        inc     A
+wc_hi:
+        sta     SCR2                ; CFA high
+        ; store CFA into the cfa field at (SCRPT),Y
+        lda     SCR1
+        sta     (SCRPTL),Y
+        iny
+        lda     SCR2
+        sta     (SCRPTL),Y
+        iny                         ; Y = CFA offset
+        ; write "jsr DOCOL" at the CFA: [$20,<DOCOL,>DOCOL]
+        lda     #$20
+        sta     (SCRPTL),Y
+        iny
+        lda     #<DOCOL
+        sta     (SCRPTL),Y
+        iny
+        lda     #>DOCOL
+        sta     (SCRPTL),Y
+        iny                         ; Y = CFA + 3
+        ; DP := CFA + 3 (first threaded xt cell)
+        tya
+        clc
+        adc     SCRPTL
+        sta     DPL
+        lda     SCRPTH
+        bcc     wc_dp1
+        inc     A
+wc_dp1:
+        sta     DPH
+        ; LAST := header start
+        lda     SCRPTL
+        sta     LASTL
+        lda     SCRPTH
+        sta     LASTH
+        lda     #1
+        sta     STATE
+        jmp     NEXT
+
+;***************************************************************
+; PROMPT: print the input prompt. The kernel ReadLine echoes the
+; user's typing and CONGetScreenLine then captures the WHOLE line
+; (prompt included), so READ_LINE skips PROMPTLEN characters.
+;***************************************************************
+PROMPTLEN = 2
+PROMPT:
+        lda     #'>'
+        jsr     WriteCharacter
+        lda     #' '
+        jsr     WriteCharacter
+        rts
+
+;***************************************************************
+; ST_SET: copy a NUL-terminated string at (SCRPTL/SCRPTH) into the
+; TIB as a length-prefixed line; set INOFF to skip the prompt.
+;***************************************************************
+ST_SET:
+        ldy     #0
+sts_len:
+        lda     (SCRPTL),Y
+        beq     sts_lenok
+        iny
+        jmp     sts_len
+sts_lenok:
+        sty     TIBBASE              ; TIB[0] = length
+        sty     TIBLEN
+        ldy     #0
+sts_copy:
+        cpy     TIBBASE
+        beq     sts_cdone
+        lda     (SCRPTL),Y
+        sta     TIBBASE+1,Y
+        iny
+        jmp     sts_copy
+sts_cdone:
+        lda     #1                  ; no prompt in test input
+        sta     INOFF
+        rts
+
+;***************************************************************
+; COPYNAM: copy the NUL-terminated string at (SCRPTL/SCRPTH) into
+; NAMBUF, upper-cased (as WORD would produce), for direct FIND /
+; NUMBER testing.
+;***************************************************************
+COPYNAM:
+        ldy     #0
+        ldx     #0
+cn_loop:
+        lda     (SCRPTL),Y
+        beq     cn_done
+        jsr     UPPER
+        sta     NAMBUF+1,X          ; store at NAMBUF[1+X] ...
+        inx                         ; ... then advance (first char -> [1])
+        iny
+        jmp     cn_loop
+cn_done:
+        stx     NAMBUF
+        rts
+
+; ST_EDSET: copy the NUL-terminated string at (SCRPTL/SCRPTH) into
+; EDLINEBUF as a length-prefixed line [len][chars]. Test helper for
+; the editor self-test (stands in for the editor's own write-back).
+ST_EDSET:
+        ldy     #0
+sed_len:
+        lda     (SCRPTL),Y
+        beq     sed_lenok
+        iny
+        jmp     sed_len
+sed_lenok:
+        sty     EDLINEBUF               ; EDLINEBUF[0] = length
+        ldy     #0
+sed_copy:
+        lda     (SCRPTL),Y
+        beq     sed_done
+        sta     EDLINEBUF+1,Y
+        iny
+        jmp     sed_copy
+sed_done:
+        rts
+
+;***************************************************************
+; File I/O (API group 3).
+;
+; SAVE ( -- )   stores the runtime dictionary -- the words defined
+;               with : since boot -- to a file.
+; LOAD ( -- )   loads it back and restores DP / LAST.
+;
+; The filename is the NEXT word on the input line (upper-cased by
+; WORD), e.g.   SAVE myname   or   LOAD myname
+;
+; File format:  [DP:2][LAST:2]  then the dictionary bytes
+;               DICT_END .. DP.  Addresses are absolute, so a
+;               saved image is only valid when reloaded at the
+;               same DICT_END (always true for this system).
+;***************************************************************
+
+; FIO_TRIGGER: A = function number; API_PARAMS must already be set.
+; Stores the function, writes the group to the control port (the
+; emulator dispatches synchronously on that write) and waits.
+FIO_TRIGGER:
+        sta     API_FUNCTION
+        lda     #GRP_FILEIO
+        sta     API_COMMAND               ; trigger dispatch
+        jsr     WaitMessage
+        rts
+
+; F_OPEN: open FCHAN on the length-prefixed name at NAMBUF,
+; mode from FMODE. Result in FERR.
+F_OPEN:
+        lda     #FCHAN
+        sta     API_PARAMS+0
+        lda     #<NAMBUF
+        sta     API_PARAMS+1
+        lda     #>NAMBUF
+        sta     API_PARAMS+2
+        lda     FMODE
+        sta     API_PARAMS+3
+        lda     #FN_FILE_OPEN
+        jsr     FIO_TRIGGER
+        lda     API_ERROR
+        sta     FERR
+        rts
+
+; F_CLOSE: close FCHAN. Result in FERR.
+F_CLOSE:
+        lda     #FCHAN
+        sta     API_PARAMS+0
+        lda     #FN_FILE_CLOSE
+        jsr     FIO_TRIGGER
+        lda     API_ERROR
+        sta     FERR
+        rts
+
+; W_SAVE ( -- ): parse a filename, store the runtime dictionary.
+W_SAVE:
+        jsr     WORD                      ; filename -> NAMBUF
+        lda     NAMBUF
+        bne     save_go                   ; have a name?
+        jmp     NEXT                      ; no name: nothing to do
+save_go:
+        lda     #3                        ; mode 3: create / truncate
+        sta     FMODE
+        jsr     F_OPEN
+        lda     FERR
+        bne     save_bail                 ; open failed
+        ; build the header [DP:2][LAST:2]
+        lda     DPL
+        sta     HDRBUF+0
+        lda     DPH
+        sta     HDRBUF+1
+        lda     LASTL
+        sta     HDRBUF+2
+        lda     LASTH
+        sta     HDRBUF+3
+        ; write the 4-byte header
+        lda     #FCHAN
+        sta     API_PARAMS+0
+        lda     #<HDRBUF
+        sta     API_PARAMS+1
+        lda     #>HDRBUF
+        sta     API_PARAMS+2
+        lda     #4
+        sta     API_PARAMS+3
+        lda     #0
+        sta     API_PARAMS+4
+        lda     #FN_FILE_WRITE
+        jsr     FIO_TRIGGER
+        lda     API_ERROR
+        bne     save_close
+        ; count = DP - DICT_END  (SCR1/SCR2)
+        sec
+        lda     DPL
+        sbc     #<DICT_END
+        sta     SCR1
+        lda     DPH
+        sbc     #>DICT_END
+        sta     SCR2
+        lda     SCR1
+        ora     SCR2
+        beq     save_close                ; empty runtime dictionary
+        ; write the dictionary bytes DICT_END..DP
+        lda     SCR1
+        sta     API_PARAMS+3
+        lda     SCR2
+        sta     API_PARAMS+4
+        lda     #<DICT_END
+        sta     API_PARAMS+1
+        lda     #>DICT_END
+        sta     API_PARAMS+2
+        lda     #FCHAN
+        sta     API_PARAMS+0
+        lda     #FN_FILE_WRITE
+        jsr     FIO_TRIGGER
+        lda     API_ERROR
+        bne     save_close
+save_close:
+        jsr     F_CLOSE
+save_bail:
+        jmp     NEXT
+
+; W_LOAD ( -- ): parse a filename, load the runtime dictionary.
+W_LOAD:
+        jsr     WORD                      ; filename -> NAMBUF
+        lda     NAMBUF
+        bne     load_go                   ; have a name?
+        jmp     NEXT                      ; no name: nothing to do
+load_go:
+        lda     #0                        ; mode 0: read-only
+        sta     FMODE
+        jsr     F_OPEN
+        lda     FERR
+        beq     load_readhdr              ; opened: read the header
+        jmp     NEXT                      ; open failed: nothing to do
+load_readhdr:
+        ; read the 4-byte header
+        lda     #FCHAN
+        sta     API_PARAMS+0
+        lda     #<HDRBUF
+        sta     API_PARAMS+1
+        lda     #>HDRBUF
+        sta     API_PARAMS+2
+        lda     #4
+        sta     API_PARAMS+3
+        lda     #0
+        sta     API_PARAMS+4
+        lda     #FN_FILE_READ
+        jsr     FIO_TRIGGER
+        lda     API_ERROR
+        bne     load_close
+        ; count = header.DP - DICT_END  (SCR1/SCR2)
+        sec
+        lda     HDRBUF+0
+        sbc     #<DICT_END
+        sta     SCR1
+        lda     HDRBUF+1
+        sbc     #>DICT_END
+        sta     SCR2
+        bcs     load_range_ok             ; R3: header DP >= DICT_END
+        bra     load_close                ; DP below dictionary: junk file
+load_range_ok:
+        ; R3: DP must not pass EDTXTBASE ($4000) -- the runtime
+        ; dictionary may not grow into the editor text store.
+        lda     HDRBUF+1
+        cmp     #>EDTXTBASE
+        bcc     load_last_ok              ; DP < $4000: fine
+        bne     load_close                ; DP > $4000: overlaps store
+        lda     HDRBUF+0
+        bne     load_close                ; DP > $4000 (hi == $40)
+load_last_ok:
+        ; R3: LAST must point strictly below DP (the last header
+        ; always ends before the dictionary end).
+        lda     HDRBUF+3
+        cmp     HDRBUF+1
+        bcc     load_count                ; LAST hi < DP hi: fine
+        bne     load_close                ; LAST hi > DP hi: junk
+        lda     HDRBUF+2
+        cmp     HDRBUF+0
+        bcs     load_close                ; LAST >= DP: junk
+load_count:
+        lda     SCR1
+        ora     SCR2
+        beq     load_restore              ; empty runtime dictionary
+        ; read the dictionary bytes into DICT_END
+        lda     SCR1
+        sta     API_PARAMS+3
+        lda     SCR2
+        sta     API_PARAMS+4
+        lda     #<DICT_END
+        sta     API_PARAMS+1
+        lda     #>DICT_END
+        sta     API_PARAMS+2
+        lda     #FCHAN
+        sta     API_PARAMS+0
+        lda     #FN_FILE_READ
+        jsr     FIO_TRIGGER
+        lda     API_ERROR
+        bne     load_close
+load_restore:
+        ; restore DP and LAST from the header
+        lda     HDRBUF+0
+        sta     DPL
+        lda     HDRBUF+1
+        sta     DPH
+        lda     HDRBUF+2
+        sta     LASTL
+        lda     HDRBUF+3
+        sta     LASTH
+        jsr     F_CLOSE
+        jmp     NEXT
+load_close:
+        jsr     F_CLOSE
+load_bail:
+        jmp     NEXT
+
+;***************************************************************
+; Screen editor (API group 13) -- the word EDIT.
+;
+; EDIT opens the kernel's multi-line editor over a source buffer
+; kept at EDTXTBASE (lines stored back-to-back as [len][chars...]).
+; The editor is a callback state machine: it asks the host for the
+; line count, each line's text and keystrokes, and reports edited /
+; inserted / deleted lines back. ESC exits the editor; the lines it
+; collected are then interpreted (run) in order.
+;***************************************************************
+
+; W_EDIT ( -- ): run the editor over a fresh buffer, then run it.
+W_EDIT:
+        lda     #1                        ; one empty line to start
+        sta     EDLCNT
+        lda     #0                        ; EDLCNT is 16-bit: high byte = 0
+        sta     EDLCNT+1                  ; (was storing 1 -> count $0101 = 257)
+        lda     #<EDTXTBASE+1             ; store end = past line 1
+        sta     EDTXTEND
+        lda     #>EDTXTBASE+1
+        sta     EDTXTEND+1
+        lda     #0
+        sta     EDTXTBASE                 ; line 1: length 0
+        lda     #<EDSTATBUF               ; status-bar text for the editor
+        sta     API_PARAMS+0
+        lda     #>EDSTATBUF
+        sta     API_PARAMS+1
+        lda     #FN_ED_INIT
+        jsr     ED_TRIGGER                ; 13,1 -> EX_INITIALISE
+ed_loop:
+        lda     API_PARAMS+0              ; callback code in param 0
+        beq     ed_exit                   ; 0 = EX_EXIT
+        asl     a                         ; *2 -> jump-table index
+        tax
+        lda     EDCBV,X
+        sta     JSRPL
+        lda     EDCBV+1,X
+        sta     JSRPH
+        jsr     EXEC_INDIRECT             ; service the callback
+        lda     #FN_ED_CONT               ; re-enter the editor (13,2); it
+        jsr     ED_TRIGGER                ; computes the next callback
+        jmp     ed_loop
+ed_exit:
+        jsr     ED_RUN                    ; interpret the collected lines
+        jmp     NEXT
+
+; ED_TRIGGER: A = function number; API_PARAMS already set. Sends it
+; to the editor group and waits for the (synchronous) handler.
+ED_TRIGGER:
+        sta     API_FUNCTION
+        lda     #GRP_EDITOR
+        sta     API_COMMAND
+        jsr     WaitMessage
+        rts
+
+; --- editor callbacks (jump-table entries 0..6) ---
+
+ED_NOP:                                   ; entry 0: unused (re-loop)
+        rts
+
+ED_INITIALISE:                            ; entry 1: report line count
+        lda     EDLCNT
+        sta     API_PARAMS+0
+        lda     EDLCNT+1
+        sta     API_PARAMS+1
+        rts
+
+ED_GETLINE:                               ; entry 2: supply line N
+        lda     API_PARAMS+1
+        sta     EDLINENO
+        lda     API_PARAMS+2
+        sta     EDLINENO+1
+        jsr     ED_FINDLINE              ; EDTXTPT -> line N (or past end)
+        lda     EDFOUND
+        bne     egl_blank                ; no such line: hand back empty
+        ldy     #0
+        lda     (EDTXTPT),Y              ; length
+        sta     EDLINEBUF
+        sta     EDLEN
+        beq     egl_ptr                 ; length 0: nothing to copy
+        ldy     #1                      ; source index (chars at [1..])
+        ldx     #0                      ; dest index (EDLINEBUF[1+X])
+egl_cloop:
+        cpx     EDLEN
+        beq     egl_ptr
+        lda     (EDTXTPT),Y
+        sta     EDLINEBUF+1,X
+        iny
+        inx
+        jmp     egl_cloop
+egl_blank:
+        lda     #0
+        sta     EDLINEBUF
+egl_ptr:
+        lda     #<EDLINEBUF             ; give the editor the buffer addr
+        sta     API_PARAMS+0
+        lda     #>EDLINEBUF
+        sta     API_PARAMS+1
+        rts
+
+ED_GETKEY:                                ; entry 3: supply a keystroke
+        lda     #FN_CON_KEY              ; group 2, function 1: read key
+        sta     API_FUNCTION             ; (non-blocking; 0 when none)
+        lda     #GRP_CONSOLE
+        sta     API_COMMAND
+        jsr     WaitMessage
+        rts                              ; key already lands in param 0
+
+ED_PUTLINE:                               ; entry 4: line N was edited
+        lda     API_PARAMS+1
+        sta     EDLINENO
+        lda     API_PARAMS+2
+        sta     EDLINENO+1
+        lda     EDLINEBUF
+        sta     EDLEN                    ; new length
+        lda     EDLINENO
+        cmp     EDLCNT
+        bcc     epl_replace              ; N <  count: replace in place
+        beq     epl_replace              ; N == count: replace in place
+        ; N > count: append the new line at the end (fall-through)
+epl_append:
+        lda     EDTXTEND
+        sta     EDTXTPT
+        lda     EDTXTEND+1
+        sta     EDTXTPT+1
+        jsr     ED_WLINE
+        ; EDTXTEND += EDLEN + 1  (the line is [len][chars])
+        clc
+        lda     EDLEN
+        adc     #1
+        sta     SCR1
+        lda     #0
+        adc     #0
+        sta     SCR2
+        clc
+        lda     EDTXTEND
+        adc     SCR1
+        sta     EDTXTEND
+        lda     EDTXTEND+1
+        adc     SCR2
+        sta     EDTXTEND+1
+        inc     EDLCNT
+        bne     epl_ap2
+        inc     EDLCNT+1
+epl_ap2:
+        rts
+epl_replace:
+        jsr     ED_FINDLINE              ; EDTXTPT -> line N
+        ldy     #0
+        lda     (EDTXTPT),Y
+        sta     EDIDX                    ; oldlen
+        sec
+        lda     EDLEN
+        sbc     EDIDX                    ; delta = newlen - oldlen
+        beq     epl_overwrite            ; same length: rewrite in place
+        sta     EDFOUND                  ; keep the signed delta
+        ; tail source = EDTXTPT + oldlen + 1
+        lda     EDTXTPT
+        clc
+        adc     EDIDX
+        adc     #1
+        sta     EDSRC
+        lda     EDTXTPT+1
+        adc     #0
+        sta     EDSRC+1
+        ; tail count = EDTXTEND - EDSRC
+        sec
+        lda     EDTXTEND
+        sbc     EDSRC
+        sta     EDCNT
+        lda     EDTXTEND+1
+        sbc     EDSRC+1
+        sta     EDCNT+1
+        ; skip the move only when the FULL 16-bit count is zero
+        lda     EDCNT
+        ora     EDCNT+1
+        beq     epl_write
+        ; tail destination = EDSRC + delta (delta sign-extended)
+        lda     EDFOUND
+        sta     SCR1                     ; delta low
+        lda     EDFOUND
+        bpl     epl_dpos
+        lda     #$FF
+        bra     epl_dsign
+epl_dpos:
+        lda     #0
+epl_dsign:
+        sta     SCR2                     ; delta high (sign)
+        clc
+        lda     EDSRC
+        adc     SCR1
+        sta     EDDST
+        lda     EDSRC+1
+        adc     SCR2
+        sta     EDDST+1
+        lda     EDFOUND
+        bpl     epl_moveup               ; delta >= 0: tail moves up
+        jsr     ED_MOVEUP                ; delta < 0: move down (forwards)
+        bra     epl_write
+epl_moveup:
+        jsr     ED_MOVDN                 ; delta > 0: move up (backwards)
+epl_write:
+        jsr     ED_WLINE                 ; [EDLEN][chars] -> (EDTXTPT)
+        ; EDTXTEND += (EDLEN - EDIDX): subtract old, add new
+        sec
+        lda     EDTXTEND
+        sbc     EDIDX
+        sta     SCR1
+        lda     EDTXTEND+1
+        bcs     epl_h1
+        dec     A
+epl_h1:
+        sta     SCR2
+        clc
+        lda     SCR1
+        adc     EDLEN
+        sta     EDTXTEND
+        lda     SCR2
+        adc     #0
+        sta     EDTXTEND+1
+        rts
+epl_overwrite:
+        jsr     ED_WLINE                 ; same length: just rewrite
+        rts
+
+ED_INSERTLINE:                            ; entry 5: blank line at N
+        lda     API_PARAMS+1
+        sta     EDLINENO
+        lda     API_PARAMS+2
+        sta     EDLINENO+1
+        lda     EDLINENO
+        cmp     EDLCNT
+        bcc     eil_find                 ; N <  count: insert at N
+        beq     eil_find                 ; N == count: insert at N
+        bra     eil_append               ; N >  count: append a blank
+eil_find:
+        jsr     ED_FINDLINE              ; EDTXTPT -> line N
+        bra     eil_shift
+eil_append:
+        lda     EDTXTEND                 ; append: no tail to move
+        sta     EDTXTPT
+        lda     EDTXTEND+1
+        sta     EDTXTPT+1
+        lda     #0
+        tay
+        sta     (EDTXTPT),Y              ; blank line: length 0
+        inc     EDLCNT
+        bne     eil_a1
+        inc     EDLCNT+1
+eil_a1:
+        lda     EDTXTEND
+        clc
+        adc     #1
+        sta     EDTXTEND
+        bcc     eil_a2
+        inc     EDTXTEND+1
+eil_a2:
+        rts
+eil_shift:
+        ; move [EDTXTPT, EDTXTEND) up one byte to make room for the
+        ; blank line's length byte at EDTXTPT
+        lda     EDTXTPT
+        sta     EDSRC                    ; source = old line N .. tail
+        lda     EDTXTPT+1
+        sta     EDSRC+1
+        clc
+        lda     EDTXTPT
+        adc     #1
+        sta     EDDST                    ; dest = one byte higher
+        lda     EDTXTPT+1
+        adc     #0
+        sta     EDDST+1
+        sec
+        lda     EDTXTEND
+        sbc     EDTXTPT
+        sta     EDCNT                    ; count = tail bytes
+        lda     EDTXTEND+1
+        sbc     EDTXTPT+1
+        sta     EDCNT+1
+        lda     EDCNT
+        ora     EDCNT+1
+        beq     eil_zero                 ; empty tail: nothing to move
+        jsr     ED_MOVDN                 ; dest > src: move up
+eil_zero:
+        lda     #0
+        tay
+        sta     (EDTXTPT),Y              ; new line: length 0
+        inc     EDLCNT
+        bne     eil_i1
+        inc     EDLCNT+1
+eil_i1:
+        lda     EDTXTEND
+        clc
+        adc     #1
+        sta     EDTXTEND
+        bcc     eil_i2
+        inc     EDTXTEND+1
+eil_i2:
+        rts
+
+ED_DELETELINE:                            ; entry 6: delete line N
+        lda     API_PARAMS+1
+        sta     EDLINENO
+        lda     API_PARAMS+2
+        sta     EDLINENO+1
+        jsr     ED_FINDLINE              ; EDTXTPT -> line N (or past end)
+        lda     EDFOUND
+        bne     edl_rts                  ; nothing to delete
+        ; bytes to remove = 1 + length of line N
+        ldy     #0
+        lda     (EDTXTPT),Y
+        clc
+        adc     #1
+        sta     EDIDX                    ; bytes to remove
+        ; tail source = EDTXTPT + EDIDX
+        lda     EDTXTPT
+        clc
+        adc     EDIDX
+        sta     EDSRC
+        lda     EDTXTPT+1
+        adc     #0
+        sta     EDSRC+1
+        ; tail count = EDTXTEND - EDSRC
+        sec
+        lda     EDTXTEND
+        sbc     EDSRC
+        sta     EDCNT
+        lda     EDTXTEND+1
+        sbc     EDSRC+1
+        sta     EDCNT+1
+        lda     EDCNT
+        ora     EDCNT+1
+        beq     edl_zero                 ; empty tail: nothing to shift
+        lda     EDTXTPT                  ; destination = EDTXTPT (move down)
+        sta     EDDST
+        lda     EDTXTPT+1
+        sta     EDDST+1
+        jsr     ED_MOVEUP
+edl_zero:
+        ; EDTXTEND -= EDIDX
+        sec
+        lda     EDTXTEND
+        sbc     EDIDX
+        sta     EDTXTEND
+        lda     EDTXTEND+1
+        bcs     edl_h1
+        dec     A
+edl_h1:
+        sta     EDTXTEND+1
+        ; EDLCNT-- (the editor may keep a phantom blank last line; that
+        ; is harmless -- GETLINE past the end simply returns empty)
+        dec     EDLCNT
+        bne     edl_done
+        dec     EDLCNT+1
+edl_done:
+        rts
+edl_rts:
+        rts
+
+;***************************************************************
+; Editor helpers
+;***************************************************************
+
+; ED_FINDLINE: EDTXTPT := address of line EDLINENO (1-based). If
+; EDLINENO > EDLCNT the pointer is left past the last line and
+; EDFOUND=1; otherwise EDFOUND=0. Clobbers A, X, Y.
+ED_FINDLINE:
+        lda     #<EDTXTBASE
+        sta     EDTXTPT
+        lda     #>EDTXTBASE
+        sta     EDTXTPT+1
+        ldx     #1                       ; current line number
+efl_loop:
+        cpx     EDLINENO
+        beq     efl_found
+        cpx     EDLCNT
+        beq     efl_past                 ; X == count, not the line
+        ldy     #0
+        lda     (EDTXTPT),Y              ; length of line X
+        clc
+        adc     #1
+        sta     EDCNT                    ; skip = 1 + len (low)
+        lda     #0
+        adc     #0
+        sta     EDCNT+1                  ; skip (high) = carry
+        clc
+        lda     EDTXTPT
+        adc     EDCNT
+        sta     EDTXTPT
+        lda     EDTXTPT+1
+        adc     EDCNT+1
+        sta     EDTXTPT+1
+        inx
+        jmp     efl_loop
+efl_found:
+        lda     #0
+        sta     EDFOUND
+        rts
+efl_past:
+        lda     #1
+        sta     EDFOUND
+        rts
+
+; ED_MOVDN: move EDCNT (16-bit) bytes from (EDSRC) to (EDDST) where
+; the destination is ABOVE the source; copies backwards so the moving
+; block is not corrupted. Clobbers A, X, Y.
+ED_MOVDN:
+        lda     EDCNT
+        ora     EDCNT+1
+        beq     emdn_done                ; nothing to move
+        lda     EDSRC                    ; point both one past the last byte
+        clc
+        adc     EDCNT
+        sta     EDSRC
+        bcc     emdn_s1
+        inc     EDSRC+1
+emdn_s1:
+        lda     EDDST
+        clc
+        adc     EDCNT
+        sta     EDDST
+        bcc     emdn_d1
+        inc     EDDST+1
+emdn_d1:
+emdn_loop:
+        lda     EDSRC                    ; step both down to the current byte
+        sec
+        sbc     #1
+        sta     EDSRC
+        bcs     emdn_s2
+        dec     EDSRC+1
+emdn_s2:
+        lda     EDDST
+        sec
+        sbc     #1
+        sta     EDDST
+        bcs     emdn_d2
+        dec     EDDST+1
+emdn_d2:
+        ldy     #0
+        lda     (EDSRC),Y
+        sta     (EDDST),Y
+        sec                              ; EDCNT-- (16-bit countdown)
+        lda     EDCNT
+        sbc     #1
+        sta     EDCNT
+        lda     EDCNT+1
+        bcs     emdn_nb
+        dec     A
+        sta     EDCNT+1
+emdn_nb:
+        lda     EDCNT
+        ora     EDCNT+1
+        bne     emdn_loop
+emdn_done:
+        rts
+
+; ED_MOVEUP: move EDCNT (16-bit) bytes from (EDSRC) to (EDDST) where
+; the destination is BELOW the source; copies forwards. Clobbers A, X, Y.
+ED_MOVEUP:
+        lda     EDCNT
+        ora     EDCNT+1
+        beq     emup_done
+emup_loop:
+        ldy     #0
+        lda     (EDSRC),Y
+        sta     (EDDST),Y
+        inc     EDSRC                    ; step both up
+        bne     emup_s1
+        inc     EDSRC+1
+emup_s1:
+        inc     EDDST
+        bne     emup_d1
+        inc     EDDST+1
+emup_d1:
+        sec                              ; EDCNT-- (16-bit countdown)
+        lda     EDCNT
+        sbc     #1
+        sta     EDCNT
+        lda     EDCNT+1
+        bcs     emup_nb
+        dec     A
+        sta     EDCNT+1
+emup_nb:
+        lda     EDCNT
+        ora     EDCNT+1
+        bne     emup_loop
+emup_done:
+        rts
+
+; ED_WLINE: write EDLINEBUF as [EDLEN][chars...] to (EDTXTPT).
+; Clobbers A, X, Y.
+ED_WLINE:
+        ldy     #0
+        lda     EDLEN
+        sta     (EDTXTPT),Y
+        ldy     #1
+        ldx     #0
+ewl_loop:
+        cpx     EDLEN
+        beq     ewl_done
+        lda     EDLINEBUF+1,X
+        sta     (EDTXTPT),Y
+        iny
+        inx
+        jmp     ewl_loop
+ewl_done:
+        rts
+
+;***************************************************************
+; ED_RUN: interpret every line in the text store, in order. Each
+; line is copied into the TIB (no prompt, so INOFF=1) and run by
+; EXEC_LINE. A bad word inside a line is reported by EXEC_LINE and
+; does not stop the rest of the program.
+;***************************************************************
+ED_RUN:
+        lda     #0
+        sta     STATE                    ; never start in compile mode
+        lda     #1
+        sta     EDIDX                    ; line counter (1-based)
+edr_loop:
+        lda     EDIDX                    ; ED_FINDLINE reads EDLINENO, not EDIDX
+        sta     EDLINENO
+        lda     #0
+        sta     EDLINENO+1
+        lda     EDIDX
+        cmp     EDLCNT
+        beq     edr_run                  ; last line (EDIDX == count): run it
+        bcs     edr_done                 ; past the end (EDIDX > count): finished
+edr_run:
+        jsr     ED_FINDLINE              ; EDTXTPT -> line EDIDX
+        ldy     #0
+        lda     (EDTXTPT),Y
+        sta     TIBBASE                  ; TIB[0] = length
+        sta     TIBLEN
+        beq     edr_next                 ; empty line: nothing to run
+        ldy     #1                       ; source index (chars at [1..])
+        ldx     #0                       ; dest index (TIB[1+X])
+edr_cloop:
+        cpx     TIBLEN
+        beq     edr_cdone
+        lda     (EDTXTPT),Y
+        sta     TIBBASE+1,X
+        iny
+        inx
+        jmp     edr_cloop
+edr_cdone:
+        lda     #1                       ; no prompt: parse from char 1
+        sta     INOFF
+        lda     #<TIBBASE
+        sta     TIBLO
+        lda     #>TIBBASE
+        sta     TIBHI
+        jsr     EXEC_LINE               ; interpret this line
+edr_next:
+        inc     EDIDX
+        jmp     edr_loop
+edr_done:
+        rts
+
+; Editor callback jump table, indexed by callback code * 2.
+EDCBV:
+        .word ED_NOP                     ; 0: unused (re-loop -> exit)
+        .word ED_INITIALISE              ; 1: report line count
+        .word ED_GETLINE                 ; 2: supply line N
+        .word ED_GETKEY                  ; 3: supply a keystroke
+        .word ED_PUTLINE                 ; 4: line N was edited
+        .word ED_INSERTLINE              ; 5: insert blank at N
+        .word ED_DELETELINE              ; 6: delete line N
+
+; EDCHK: follow a cmp/lda that set the Z flag; when the check passed
+; (Z=1) skip the fail-flag store, otherwise record ST_EDFAIL=1 and
+; carry on. \@ makes the skip label unique per expansion, so the
+; branch is always a short forward one (no ±127 reach problems).
+EDCHK .macro
+        beq     edok\@
+        lda     #1
+        sta     ST_EDFAIL
+edok\@:
+.endm
+
+ST_EDFAIL = $0630                        ; T12 failure accumulator
+
+; Phase-5 test-only stashes (page 3, free above TESTFAIL=$030D).
+; Survive EXEC_LINE (which clobbers SCR1-SCR4 and NAMBUF).
+T33A    = $030E                         ; T33: SEM data-cell address
+T33B    = $0310                         ; T33: created task_addr
+
+; XCALL: run the threaded primitive/word whose xt is the macro
+; argument, through the DTC trampoline, and rts back here. Threaded
+; words end in "jmp NEXT", so they cannot be reached with jsr.
+XCALL .macro xt
+        lda     #<\xt
+        sta     SVL
+        lda     #>\xt
+        sta     SVH
+        jsr     EXEC_XT
+.endm
+
+; STLINE: load the NUL-terminated string \str into the TIB and
+; interpret it (same sequence the line-based tests use by hand).
+STLINE .macro str
+        lda     #<\str
+        sta     SCRPTL
+        lda     #>\str
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE
+.endm
+
+; SETPRIO: TOS = task_addr; set TCB_PRIO = val (val < 256).
+; CREATE_TASK defaults every task to priority 10, so tests that
+; need a specific priority poke it here before ADD_TASK.
+SETPRIO .macro val
+        clc
+        lda     TOSL
+        adc     #TCB_PRIO
+        sta     SCR1
+        lda     TOSH
+        adc     #0
+        sta     SCR2
+        ldy     #0
+        lda     #\val
+        sta     (SCR1),Y
+        iny
+        lda     #0
+        sta     (SCR1),Y
+.endm
+
+;***************************************************************
+; SELF_TEST: verify the stack engine, FIND, NUMBER, a pre-built
+; colon body, the compiler (: ;), and control flow. Results are
+; reported on the debug port as "FORTH SELF-TEST: PASS" or FAIL.
+;***************************************************************
+TESTFAIL = $030D
+SELF_TEST:
+        lda     #'S'
+        jsr     DEBUG_EMIT
+        lda     #0
+        sta     TESTFAIL
+
+        ; --- T1: 5 3 + = 8 ---
+        lda     #1
+        sta     CURTEST
+        jsr     st_push5
+        jsr     st_push3
+        XCALL W_PLUS
+        lda     TOSL
+        cmp     #8
+        beq     st_t1ok
+        jsr     st_fail
+        bra     st_t1done
+st_t1ok:
+        XCALL W_DROP
+st_t1done:
+        lda     #'a'
+        jsr     DEBUG_EMIT
+
+        ; --- T2: 20 6 - = 14 ---
+        lda     #2
+        sta     CURTEST
+        jsr     st_push20
+        jsr     st_push6
+        XCALL W_MINUS
+        lda     TOSL
+        cmp     #14
+        beq     st_t2ok
+        jsr     st_fail
+        bra     st_t2done
+st_t2ok:
+        XCALL W_DROP
+st_t2done:
+
+        ; --- T3: 7 DUP DROP = 7 ---
+        lda     #3
+        sta     CURTEST
+        jsr     st_push7
+        XCALL W_DUP
+        XCALL W_DROP
+        lda     TOSL
+        cmp     #7
+        beq     st_t3ok
+        jsr     st_fail
+        bra     st_t3done
+st_t3ok:
+        XCALL W_DROP
+st_t3done:
+
+        ; --- T4: FIND "DUP" -> found (primitive) ---
+        lda     #4
+        sta     CURTEST
+        lda     #<TS_dup
+        sta     SCRPTL
+        lda     #>TS_dup
+        sta     SCRPTH
+        jsr     COPYNAM              ; NAMBUF <- "DUP"
+        jsr     FIND
+        lda     FNDOK
+        beq     st_t4nf
+        lda     FCTY
+        and     #$80
+        bne     st_t4nf              ; DUP is a primitive, not colon
+        bra     st_t4done
+st_t4nf:
+        jsr     st_fail
+st_t4done:
+
+        ; --- T5: NUMBER "42" -> 42 ---
+        lda     #5
+        sta     CURTEST
+        lda     #<TS_42
+        sta     SCRPTL
+        lda     #>TS_42
+        sta     SCRPTH
+        jsr     COPYNAM
+        jsr     NUMBER
+        lda     NUMOK
+        beq     st_t5nf
+        lda     SVL
+        cmp     #42
+        bne     st_t5nf
+        bra     st_t5done
+st_t5nf:
+        jsr     st_fail
+st_t5done:
+
+        ; --- T6: pre-built DTC colon body 5 3 + -> 8 ---
+        lda     #6
+        sta     CURTEST
+        lda     #<T6DEF
+        sta     SVL
+        lda     #>T6DEF
+        sta     SVH
+        jsr     EXEC_XT             ; run the static definition
+        lda     TOSL
+        cmp     #8
+        beq     st_t6ok
+        jsr     st_fail
+        bra     st_t6done
+st_t6ok:
+        XCALL W_DROP
+st_t6done:
+        lda     #'b'
+        jsr     DEBUG_EMIT
+
+        ; --- T7: compiler -- define TADD, run it, expect 5 ---
+        lda     #7
+        sta     CURTEST
+        lda     #<TS_defTADD
+        sta     SCRPTL
+        lda     #>TS_defTADD
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE            ; : TADD 2 3 + ;
+        ; run TADD
+        lda     #<TS_runTADD
+        sta     SCRPTL
+        lda     #>TS_runTADD
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE            ; TADD -> pushes 5
+        lda     TOSL
+        cmp     #5
+        beq     st_t7ok
+        jsr     st_fail
+        bra     st_t7done
+st_t7ok:
+        XCALL W_DROP
+st_t7done:
+        ; --- T8: IF/THEN -- define TIF, run it, expect 77 ---
+        lda     #8
+        sta     CURTEST
+        lda     #<TS_defTIF
+        sta     SCRPTL
+        lda     #>TS_defTIF
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE            ; : TIF 1 IF 77 THEN ;   (single line)
+        lda     #<TS_runTIF
+        sta     SCRPTL
+        lda     #>TS_runTIF
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE            ; TIF -> 77
+        lda     TOSL
+        cmp     #77
+        beq     st_t8ok
+        jsr     st_fail
+        bra     st_t8done
+st_t8ok:
+        XCALL W_DROP
+st_t8done:
+
+        ; --- T9: DO/LOOP -- pre-built DTC body, expect TSTVAR=3 ---
+        lda     #9
+        sta     CURTEST
+        lda     #<T9DEF
+        sta     SVL
+        lda     #>T9DEF
+        sta     SVH
+        jsr     EXEC_XT             ; TOS = TSTVAR after loop
+        lda     TOSL
+        cmp     #3
+        beq     st_t9ok
+        jsr     st_fail
+        bra     st_t9done
+st_t9ok:
+        XCALL W_DROP
+st_t9done:
+        lda     #'c'
+        jsr     DEBUG_EMIT
+
+        ; --- T10: SAVE/LOAD file round-trip ---
+        ; Define TSL, check it runs, SAVE it, forget the runtime
+        ; dictionary, check TSL is gone, LOAD it back, check TSL
+        ; runs again. Requires the emulator storage path to be set.
+        lda     #10
+        sta     CURTEST
+        lda     #<TS_defTSL
+        sta     SCRPTL
+        lda     #>TS_defTSL
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; : TSL 99 ;
+        lda     #<TS_runTSL
+        sta     SCRPTL
+        lda     #>TS_runTSL
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; TSL -> 99
+        lda     TOSL
+        cmp     #99
+        bne     st_t10nf
+        XCALL W_DROP
+        ; SAVE the runtime dictionary
+        lda     #<TS_save
+        sta     SCRPTL
+        lda     #>TS_save
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; SAVE forthtmp
+        ; forget the runtime dictionary (boot-time DP / LAST)
+        lda     #<DICT_END
+        sta     DPL
+        lda     #>DICT_END
+        sta     DPH
+        lda     #<LAST_WORD
+        sta     LASTL
+        lda     #>LAST_WORD
+        sta     LASTH
+        ; TSL must no longer be found
+        lda     #<TS_runTSL
+        sta     SCRPTL
+        lda     #>TS_runTSL
+        sta     SCRPTH
+        jsr     COPYNAM
+        jsr     FIND
+        lda     FNDOK
+        bne     st_t10nf                  ; still found: forget failed
+        ; LOAD the dictionary back
+        lda     #<TS_load
+        sta     SCRPTL
+        lda     #>TS_load
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; LOAD forthtmp
+        ; TSL must run again, giving 99
+        lda     #<TS_runTSL
+        sta     SCRPTL
+        lda     #>TS_runTSL
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; TSL -> 99
+        lda     TOSL
+        cmp     #99
+        bne     st_t10nf
+        bra     st_t10done
+st_t10nf:
+        jsr     st_fail
+st_t10done:
+        lda     #'h'
+        jsr     DEBUG_EMIT
+
+        ; --- T11: group-13 editor protocol handshake ---
+        ; 13,1 must return EX_INITIALISE; supplying a line count and
+        ; re-entering (13,2) must ask for line 1 (EX_GETLINE).
+        lda     #11
+        sta     CURTEST
+        lda     #<EDSTATBUF
+        sta     API_PARAMS+0
+        lda     #>EDSTATBUF
+        sta     API_PARAMS+1
+        lda     #FN_ED_INIT
+        jsr     ED_TRIGGER                 ; 13,1
+        lda     API_PARAMS+0
+        cmp     #EX_INITIALISE
+        bne     st_t11nf
+        lda     #1                         ; line count = 1 (low byte)
+        sta     API_PARAMS+0
+        lda     #0
+        sta     API_PARAMS+1
+        lda     #FN_ED_CONT
+        jsr     ED_TRIGGER                 ; 13,2
+        lda     API_PARAMS+0
+        cmp     #EX_GETLINE
+        bne     st_t11nf
+        lda     API_PARAMS+1               ; requested line = 1
+        cmp     #1
+        bne     st_t11nf
+        bra     st_t11done
+st_t11nf:
+        jsr     st_fail
+st_t11done:
+
+        ; --- T12: editor text-store logic (no screen needed) ---
+        ; Build "AB" / "CDE", then exercise FINDLINE, PUTLINE
+        ; (grow -> tail moves up, shrink -> tail moves down),
+        ; DELETELINE, INSERTLINE and append. A single ST_EDFAIL
+        ; flag is set on any mismatch and reported at the end.
+        lda     #12
+        sta     CURTEST
+        lda     #0
+        sta     ST_EDFAIL
+        lda     #2
+        sta     EDLCNT
+        lda     #0                   ; 16-bit count: high byte = 0 (was 2 -> $0202)
+        sta     EDLCNT+1
+        lda     #<EDTXTBASE+7
+        sta     EDTXTEND
+        lda     #>EDTXTBASE+7
+        sta     EDTXTEND+1
+        lda     #2
+        sta     EDTXTBASE+0
+        lda     #'A'
+        sta     EDTXTBASE+1
+        lda     #'B'
+        sta     EDTXTBASE+2
+        lda     #3
+        sta     EDTXTBASE+3
+        lda     #'C'
+        sta     EDTXTBASE+4
+        lda     #'D'
+        sta     EDTXTBASE+5
+        lda     #'E'
+        sta     EDTXTBASE+6
+        ; FIND line 1 -> length 2
+        lda     #1
+        sta     EDLINENO
+        sta     EDLINENO+1
+        jsr     ED_FINDLINE
+        lda     EDFOUND
+        EDCHK
+        ldy     #0
+        lda     (EDTXTPT),Y
+        cmp     #2
+        EDCHK
+        ; FIND line 2 -> length 3
+        lda     #2
+        sta     EDLINENO
+        jsr     ED_FINDLINE
+        lda     EDFOUND
+        EDCHK
+        ldy     #0
+        lda     (EDTXTPT),Y
+        cmp     #3
+        EDCHK
+        ; FIND line 3 -> past the end (EDFOUND must be 1)
+        lda     #3
+        sta     EDLINENO
+        jsr     ED_FINDLINE
+        lda     EDFOUND
+        bne     t12_f3ok
+        lda     #1
+        sta     ST_EDFAIL
+t12_f3ok:
+        ; PUTLINE grow line 1 to "XYZW" (tail must move up)
+        lda     #<TS_edXYZW
+        sta     SCRPTL
+        lda     #>TS_edXYZW
+        sta     SCRPTH
+        jsr     ST_EDSET
+        lda     #1
+        sta     API_PARAMS+1
+        lda     #0
+        sta     API_PARAMS+2
+        jsr     ED_PUTLINE
+        lda     EDTXTEND
+        cmp     #<EDTXTBASE+9             ; grew by 2
+        EDCHK
+        lda     #2
+        sta     EDLINENO
+        jsr     ED_FINDLINE
+        ldy     #1
+        lda     (EDTXTPT),Y
+        cmp     #'C'                      ; line 2 intact, shifted up
+        EDCHK
+        ; PUTLINE shrink line 1 to "P" (tail must move down)
+        lda     #<TS_edP
+        sta     SCRPTL
+        lda     #>TS_edP
+        sta     SCRPTH
+        jsr     ST_EDSET
+        lda     #1
+        sta     API_PARAMS+1
+        jsr     ED_PUTLINE
+        lda     EDTXTEND
+        cmp     #<EDTXTBASE+6             ; shrank by 3
+        EDCHK
+        lda     #2
+        sta     EDLINENO
+        jsr     ED_FINDLINE
+        ldy     #1
+        lda     (EDTXTPT),Y
+        cmp     #'C'                      ; line 2 intact, shifted down
+        EDCHK
+        ; DELETELINE 1 -> "CDE" becomes line 1, count 1
+        lda     #1
+        sta     API_PARAMS+1
+        jsr     ED_DELETELINE
+        lda     EDLCNT
+        cmp     #1
+        EDCHK
+        lda     EDTXTEND
+        cmp     #<EDTXTBASE+4
+        EDCHK
+        lda     #1
+        sta     EDLINENO
+        jsr     ED_FINDLINE
+        ldy     #0
+        lda     (EDTXTPT),Y
+        cmp     #3
+        EDCHK
+        ; INSERTLINE 1 -> blank line 1, "CDE" shifts to line 2
+        lda     #1
+        sta     API_PARAMS+1
+        jsr     ED_INSERTLINE
+        lda     EDLCNT
+        cmp     #2
+        EDCHK
+        lda     EDTXTEND
+        cmp     #<EDTXTBASE+5
+        EDCHK
+        lda     EDTXTBASE+0
+        cmp     #0                        ; new line 1 is blank
+        EDCHK
+        lda     EDTXTBASE+1
+        cmp     #3                        ; "CDE" len moved to +1
+        EDCHK
+        ; PUTLINE append line 3 = "QQ"
+        lda     #<TS_edQQ
+        sta     SCRPTL
+        lda     #>TS_edQQ
+        sta     SCRPTH
+        jsr     ST_EDSET
+        lda     #3
+        sta     API_PARAMS+1
+        jsr     ED_PUTLINE
+        lda     EDLCNT
+        cmp     #3
+        EDCHK
+        lda     EDTXTEND
+        cmp     #<EDTXTBASE+8
+        EDCHK
+        lda     EDTXTBASE+5
+        cmp     #2                        ; line 3 len at +5
+        EDCHK
+        ; --- report T12 ---
+        lda     ST_EDFAIL
+        beq     st_t12done
+        jsr     st_fail
+st_t12done:
+
+        ; --- T13: FIND "EDIT" -> found, primitive (well-formed
+        ; dictionary entry, linked as the last word) ---
+        lda     #13
+        sta     CURTEST
+        lda     #<TS_edit
+        sta     SCRPTL
+        lda     #>TS_edit
+        sta     SCRPTH
+        jsr     COPYNAM                  ; NAMBUF <- "EDIT"
+        jsr     FIND
+        lda     FNDOK
+        beq     st_t13nf
+        lda     FCTY
+        and     #$80
+        bne     st_t13nf                 ; EDIT is a primitive, not colon
+        bra     st_t13done
+st_t13nf:
+        jsr     st_fail
+st_t13done:
+
+        ; --- T14: interpret "1 2 +" through the real interpreter ---
+        ; (ST_SET + EXEC_LINE, not the st_push helpers: this catches
+        ; bugs in the interpret path, e.g. literals overwriting TOS)
+        lda     #14
+        sta     CURTEST
+        lda     #<TS_t14
+        sta     SCRPTL
+        lda     #>TS_t14
+        sta     SCRPTH
+        jsr     ST_SET                   ; TIB <- "1 2 +", INOFF=1
+        jsr     EXEC_LINE
+        lda     TOSL
+        cmp     #3
+        bne     st_t14nf
+        XCALL W_DROP                   ; back to the empty stack
+        bra     st_t14done
+st_t14nf:
+        jsr     st_fail
+st_t14done:
+
+        ; --- T15: FIND "WORDS" -> found, primitive (well-formed,
+        ; correctly linked into the dictionary chain) ---
+        lda     #15
+        sta     CURTEST
+        lda     #<TS_words
+        sta     SCRPTL
+        lda     #>TS_words
+        sta     SCRPTH
+        jsr     COPYNAM                  ; NAMBUF <- "WORDS"
+        jsr     FIND
+        lda     FNDOK
+        beq     st_t15nf
+        lda     FCTY
+        and     #$80
+        bne     st_t15nf                 ; WORDS is a primitive, not colon
+        bra     st_t15done
+st_t15nf:
+        jsr     st_fail
+st_t15done:
+
+        ; --- T16: WORDS runs to completion and leaves the data
+        ; stack undisturbed (a sentinel pushed before it must still
+        ; be on top after it returns). Headless, its console output
+        ; goes to the virtual screen; reaching the PASS banner proves
+        ; the header-chain walk terminates. ---
+        lda     #16
+        sta     CURTEST
+        lda     #99
+        jsr     st_pushv                 ; TOS = 99 (sentinel)
+        XCALL W_WORDS                  ; print the whole dictionary
+        jsr     POP                      ; SV = sentinel
+        lda     SVL
+        cmp     #99
+        bne     st_t16nf
+        bra     st_t16done
+st_t16nf:
+        jsr     st_fail
+st_t16done:
+
+        ; --- T17: WORDS_BUILD produces the exact expected list ---
+        ; Compared in memory against TS_words_exp; the built string
+        ; is also dumped to the debug port between [ ] markers so the
+        ; actual WORDS output can be eyeballed in the log.
+        lda     #17
+        sta     CURTEST
+        ; reset the runtime dictionary to the static state: earlier
+        ; tests defined TADD/TIF/TSL (and T10's LOAD restored them),
+        ; so WORDS would otherwise see those too. Boot-state DP/LAST
+        ; gives a known, deterministic word set.
+        lda     #<DICT_END
+        sta     DPL
+        lda     #>DICT_END
+        sta     DPH
+        lda     #<LAST_WORD
+        sta     LASTL
+        lda     #>LAST_WORD
+        sta     LASTH
+        jsr     WORDS_BUILD             ; WRDBUF = list, WRDLEN = length
+        lda     #'['
+        jsr     DEBUG_EMIT
+        ldy     #0
+ts17_dl:
+        cpy     WRDLEN
+        beq     ts17_de
+        lda     WRDBUF,Y
+        jsr     DEBUG_EMIT
+        iny
+        jmp     ts17_dl
+ts17_de:
+        lda     #']'
+        jsr     DEBUG_EMIT
+        ; expected length?
+        ldy     #0
+ts17_len:
+        lda     TS_words_exp,Y
+        beq     ts17_lenend
+        iny
+        jmp     ts17_len
+ts17_lenend:
+        cpy     WRDLEN
+        bne     st_t17nf
+        ; byte-for-byte match?
+        ldy     #0
+ts17_cmp:
+        cpy     WRDLEN
+        beq     ts17_ok
+        lda     WRDBUF,Y
+        cmp     TS_words_exp,Y
+        bne     st_t17nf
+        iny
+        jmp     ts17_cmp
+ts17_ok:
+        bra     st_t17done
+st_t17nf:
+        jsr     st_fail
+st_t17done:
+
+        ; --- T18: WORD caps an over-long name at 63 chars (R1
+        ; regression). TS_longword is 70 chars; after WORD the
+        ; NAMBUF count must be exactly 63 (the dictionary's 6-bit
+        ; name limit), not 70, and the name must not have overrun
+        ; zero page. ---
+        lda     #18
+        sta     CURTEST
+        lda     #<TS_longword
+        sta     SCRPTL
+        lda     #>TS_longword
+        sta     SCRPTH
+        jsr     ST_SET                   ; TIB <- 70-char word
+        jsr     WORD
+        lda     NAMBUF
+        cmp     #63                      ; capped at 63, not 70
+        bne     st_t18nf
+        lda     NAMBUF+1
+        cmp     #'0'                     ; first char preserved
+        bne     st_t18nf
+        lda     NAMBUF+63
+        cmp     #'2'                     ; 63rd char = string[62] = '2'
+        bne     st_t18nf
+        bra     st_t18done
+st_t18nf:
+        jsr     st_fail
+st_t18done:
+
+        ; --- T19: LOAD rejects a junk file header (R3 regression).
+        ; Write files whose 4-byte header is inconsistent -- junk
+        ; #1: LAST above DP; junk #2: DP one past EDTXTBASE -- and
+        ; LOAD them, checking DP/LAST were left untouched at the
+        ; known baseline. Both files carry complete bodies so the
+        ; pre-R3 code would really restore the bad values (the
+        ; file writing lives in st_t19_wr/st_t19_wr_big helpers
+        ; to keep branches in range). ---
+        lda     #19
+        sta     CURTEST
+        ; known DP/LAST baseline (boot-time values)
+        lda     #<DICT_END
+        sta     DPL
+        lda     #>DICT_END
+        sta     DPH
+        lda     #<LAST_WORD
+        sta     LASTL
+        lda     #>LAST_WORD
+        sta     LASTH
+        ; junk header #1: LAST = $FFFF (above DP)
+        lda     #<TS_badhdr1
+        sta     SVL
+        lda     #>TS_badhdr1
+        sta     SVH
+        jsr     st_t19_wr
+        bne     st_t19nf
+        lda     #<TS_loadbad
+        sta     SCRPTL
+        lda     #>TS_loadbad
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; LOAD forthbad (junk #1)
+        jsr     st_t19_check
+        bne     st_t19nf
+        ; junk header #2: DP = $4001 (into the editor store)
+        lda     #<TS_badhdr2
+        sta     SVL
+        lda     #>TS_badhdr2
+        sta     SVH
+        jsr     st_t19_wr_big
+        bne     st_t19nf
+        lda     #<TS_loadbad
+        sta     SCRPTL
+        lda     #>TS_loadbad
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; LOAD forthbad (junk #2)
+        jsr     st_t19_check
+        bne     st_t19nf
+        bra     st_t19done
+st_t19nf:
+        jsr     st_fail
+st_t19done:
+        lda     #'d'
+        jsr     DEBUG_EMIT
+
+        ; --- T20: 6 7 * = 42. W_MUL used to shift the MULTIPLIER left
+        ; and test bit 0, so it added the multiplicand at most once
+        ; (6*7 gave 6). Now copies into SCR1..SCR4 and calls MUL16. ---
+        lda     #20
+        sta     CURTEST
+        jsr     st_push6
+        jsr     st_push7
+        XCALL W_MUL
+        lda     TOSL
+        cmp     #42
+        beq     st_t20ok
+        jsr     st_fail
+        bra     st_t20done
+st_t20ok:
+        XCALL W_DROP
+st_t20done:
+
+        ; --- T21: OVER duplicates the SECOND item (NOS at (DSPL)).
+        ; The old code read (DSPL)+2 (the third item). With stack
+        ; [99 11 22] (22=TOS), OVER must put 11 on top, not 99. ---
+        lda     #21
+        sta     CURTEST
+        lda     #99
+        jsr     st_pushv
+        lda     #11
+        jsr     st_pushv
+        lda     #22
+        jsr     st_pushv
+        XCALL W_OVER
+        lda     TOSL
+        cmp     #11
+        bne     st_t21nf
+        ldy     #0
+        lda     (DSPL),Y              ; NOS must still be 22
+        cmp     #22
+        bne     st_t21nf
+        bra     st_t21done
+st_t21nf:
+        jsr     st_fail
+st_t21done:
+        XCALL W_DROP                ; clean up the 4 items
+        XCALL W_DROP
+        XCALL W_DROP
+        XCALL W_DROP
+
+        ; --- T22: ! consumes BOTH cells. The old code stored then
+        ; popped only one cell, leaking the address. Verify the store
+        ; happened AND DSP returned to its baseline. ---
+        lda     #22
+        sta     CURTEST
+        lda     DSPL
+        sta     SCR1                  ; baseline DSP
+        lda     DSPH
+        sta     SCR2
+        lda     #<TSTVAR
+        sta     SVL
+        lda     #>TSTVAR
+        sta     SVH
+        jsr     PUSH                  ; push &TSTVAR
+        lda     #99
+        jsr     st_pushv              ; push 99
+        XCALL W_STORE               ; TSTVAR := 99 (must consume both)
+        lda     TSTVAR
+        cmp     #99
+        bne     st_t22nf
+        lda     DSPL
+        cmp     SCR1
+        bne     st_t22nf
+        lda     DSPH
+        cmp     SCR2
+        bne     st_t22nf
+        bra     st_t22done
+st_t22nf:
+        jsr     st_fail
+st_t22done:
+
+        ; --- T23: . on a negative value negates then prints the digits.
+        ; The '-' glyph goes to the console (invisible headless); we
+        ; verify the negate+digits path via DBGBUF, which must hold "5"
+        ; for |-5|. ---
+        lda     #23
+        sta     CURTEST
+        XCALL W_DEC                 ; BASE := 10
+        lda     #0
+        sta     IDX                   ; clear the digit buffer
+        lda     #$FB                  ; push -5 ($FFFB)
+        sta     SVL
+        lda     #$FF
+        sta     SVH
+        jsr     PUSH
+        XCALL W_DOT                 ; pops -5, prints "-5"
+        lda     IDX
+        cmp     #1
+        bne     st_t23nf
+        lda     DBGBUF
+        cmp     #'5'
+        bne     st_t23nf
+        bra     st_t23done
+st_t23nf:
+        jsr     st_fail
+st_t23done:
+
+        ; --- T24: U. in HEX. The old code used ora #'A', corrupting odd
+        ; digits ($AB printed "AA"). Digits are stored LSB-first in
+        ; DBGBUF: $AB -> DBGBUF = "BA" (B=lsb, A=msb), printed reversed
+        ; as "AB". ---
+        lda     #24
+        sta     CURTEST
+        XCALL W_HEX                 ; BASE := 16
+        lda     #0
+        sta     IDX
+        lda     #$AB
+        jsr     st_pushv              ; push $AB (171)
+        XCALL W_UDOT                ; pops, prints "AB"
+        lda     IDX
+        cmp     #2
+        bne     st_t24nf
+        lda     DBGBUF
+        cmp     #'B'                  ; lsb digit
+        bne     st_t24nf
+        lda     DBGBUF+1
+        cmp     #'A'                  ; msb digit
+        bne     st_t24nf
+        bra     st_t24done
+st_t24nf:
+        jsr     st_fail
+st_t24done:
+        XCALL W_DEC                       ; restore BASE=10 (T28 parses "42")
+
+        ; --- T25: nested colon definitions (DTC) --
+        ; : DOUBLE 2 * ; : QUAD DOUBLE DOUBLE ; 5 QUAD -> 20.
+        ; Exercises DOCOL's IP save/restore across two levels of
+        ; colon nesting (the old tagged-triple runner could not do
+        ; this: a nested colon call clobbered the outer CPTR). ---
+        lda     #25
+        sta     CURTEST
+        lda     #<TS_defDBL
+        sta     SCRPTL
+        lda     #>TS_defDBL
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; : DOUBLE 2 * ;
+        lda     #<TS_defQUAD
+        sta     SCRPTL
+        lda     #>TS_defQUAD
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; : QUAD DOUBLE DOUBLE ;
+        lda     #<TS_runQUAD
+        sta     SCRPTL
+        lda     #>TS_runQUAD
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; 5 QUAD -> 20
+        lda     TOSL
+        cmp     #20
+        bne     st_t25nf
+        XCALL W_DROP
+        bra     st_t25done
+st_t25nf:
+        jsr     st_fail
+st_t25done:
+        ; --- T26: ' (tick) -- define TADD, tick it, execute -> 5 ---
+        ; (TADD was defined in T7 but forgotten by the T17/T19
+        ; dictionary resets, so redefine it here.)
+        lda     #26
+        sta     CURTEST
+        lda     #<TS_defTADD
+        sta     SCRPTL
+        lda     #>TS_defTADD
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; : TADD 2 3 + ;
+        lda     #<TS_tick
+        sta     SCRPTL
+        lda     #>TS_tick
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; ' TADD -> TOS = xt
+        lda     TOSL
+        sta     SVL
+        lda     TOSH
+        sta     SVH
+        jsr     EXEC_XT                   ; run TADD -> pushes 5
+        lda     TOSL
+        cmp     #5
+        beq     st_t26ok
+        jsr     st_fail
+        bra     st_t26done
+st_t26ok:
+        XCALL W_DROP
+st_t26done:
+        ; --- T27: HERE / ALLOT -- DP advances by 3 ---
+        ; DP0 goes to DP0L/H, NOT SCR1/2: EXEC_LINE parses "3"
+        ; through NUMBER -> UDMOD, which clobbers SCR1-SCR4.
+        lda     #27
+        sta     CURTEST
+        lda     DPL
+        sta     DP0L
+        lda     DPH
+        sta     DP0H                      ; DP0
+        lda     #<TS_hereallot
+        sta     SCRPTL
+        lda     #>TS_hereallot
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; HERE 3 ALLOT -> DP += 3
+        ; DP - 3 == DP0 (SBC propagates the borrow into the hi byte;
+        ; an ADC #0 here would instead add the carry left by CMP)
+        sec
+        lda     DPL
+        sbc     #3
+        cmp     DP0L
+        bne     st_t27fail
+        lda     DPH
+        sbc     #0
+        cmp     DP0H
+        bne     st_t27fail
+        bra     st_t27done
+st_t27fail:
+        jsr     st_fail
+st_t27done:
+        ; --- T28: VARIABLE -- defines T28V; 42 ! stores; @ fetches ---
+        lda     #28
+        sta     CURTEST
+        lda     #<TS_defvar
+        sta     SCRPTL
+        lda     #>TS_defvar
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; VARIABLE T28V
+        ; FIND must locate T28V
+        lda     #<TS_t28v
+        sta     SCRPTL
+        lda     #>TS_t28v
+        sta     SCRPTH
+        jsr     COPYNAM                   ; NAMBUF <- "T28V"
+        jsr     FIND
+        lda     FNDOK
+        beq     st_t28fail
+        ; T28V 42 !  then  T28V @ -> 42
+        lda     #<TS_varstore
+        sta     SCRPTL
+        lda     #>TS_varstore
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE
+        lda     #<TS_varfetch
+        sta     SCRPTL
+        lda     #>TS_varfetch
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; T28V @ -> TOS = 42
+        lda     TOSL
+        cmp     #42
+        bne     st_t28fail
+        bra     st_t28done
+st_t28fail:
+        jsr     st_fail
+st_t28done:
+        ; --- T29: >R / R> -- 7 survives the round trip ---
+        lda     #29
+        sta     CURTEST
+        lda     #7
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH                      ; stack: 7
+        lda     #<TS_tor
+        sta     SCRPTL
+        lda     #>TS_tor
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; >R -> RS top = 7
+        lda     #<TS_fromr
+        sta     SCRPTL
+        lda     #>TS_fromr
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; R> -> TOS = 7
+        lda     TOSL
+        cmp     #7
+        beq     st_t29ok
+        jsr     st_fail
+        bra     st_t29done
+st_t29ok:
+        XCALL W_DROP
+st_t29done:
+        ; --- T30: I -- 0 5 0 DO I + LOOP -> 10 ---
+        lda     #30
+        sta     CURTEST
+        lda     #<TS_defT30
+        sta     SCRPTL
+        lda     #>TS_defT30
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; : T30 0 5 0 DO I + LOOP ;
+        lda     #<TS_runT30
+        sta     SCRPTL
+        lda     #>TS_runT30
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; T30 -> 10
+        lda     TOSL
+        cmp     #10
+        beq     st_t30ok
+        jsr     st_fail
+        bra     st_t30done
+st_t30ok:
+        XCALL W_DROP
+st_t30done:
+        ; --- T31: MS? -- monotonic (t2 >= t1) ---
+        lda     #31
+        sta     CURTEST
+        jsr     GET_MS
+        lda     SVL
+        sta     SCR1
+        lda     SVH
+        sta     SCR2                      ; t1
+        lda     #<TS_msq
+        sta     SCRPTL
+        lda     #>TS_msq
+        sta     SCRPTH
+        jsr     ST_SET
+        jsr     EXEC_LINE                 ; MS? -> TOS = t2
+        lda     TOSH
+        cmp     SCR2
+        bcc     st_t31fail                ; t2 hi < t1 hi
+        bne     st_t31ok                  ; t2 hi > t1 hi
+        lda     TOSL
+        cmp     SCR1
+        bcc     st_t31fail
+st_t31ok:
+        XCALL W_DROP
+        bra     st_t31done
+st_t31fail:
+        jsr     st_fail
+st_t31done:
+        ; --- T32: priority & round-robin ---
+        ; Tasks B (prio 5) and A (prio 1) are created and added B
+        ; first, then A: correct priority sorting yields [A,B,MAIN],
+        ; so when main PAUSEs, A runs before B (plain append-at-tail
+        ; would yield [B,A,MAIN] and fail the VC32 check). Each task
+        ; body ends in W_TASK_HALT (removed, runs exactly once).
+        ; VC32 snapshots ORD32 when B runs: == 1 proves A ran first.
+        lda     #32
+        sta     CURTEST
+        STLINE  TS_t32vars
+        STLINE  TS_t32ta
+        STLINE  TS_t32tb
+        STLINE  TS_t32ctb               ; ' TB32 CREATE_TASK -> task_B
+        SETPRIO 5
+        STLINE  TS_addtask              ; ADD_TASK (B)
+        STLINE  TS_t32cta               ; ' TA32 CREATE_TASK -> task_A
+        SETPRIO 1
+        STLINE  TS_addtask              ; ADD_TASK (A)
+        STLINE  TS_t32pause             ; main yields; A then B run & halt
+        STLINE  TS_t32va
+        lda     TOSL
+        cmp     #1
+        bne     st_t32fail
+        XCALL W_DROP
+        STLINE  TS_t32vb
+        lda     TOSL
+        cmp     #1
+        bne     st_t32fail
+        XCALL W_DROP
+        STLINE  TS_t32vc
+        lda     TOSL
+        cmp     #1
+        bne     st_t32fail
+        XCALL W_DROP
+        bra     st_t32done
+st_t32fail:
+        jsr     st_fail
+st_t32done:
+        ; --- T33: semaphore gating ---
+        ; TA33 is created with TCB_SEM = &SEM_data (SEM starts at 0).
+        ; While *sem == 0 the scheduler skips it: main's PAUSE returns
+        ; with VA33 still 0. After "SEM 1 !" the task is ready: the
+        ; next PAUSE lets it run (VA33 = 1) and halt.
+        lda     #33
+        sta     CURTEST
+        STLINE  TS_t33setup
+        STLINE  TS_t33ta
+        STLINE  TS_t33sem               ; SEM -> TOS = &SEM_data
+        lda     TOSL
+        sta     T33A
+        lda     TOSH
+        sta     T33A+1
+        XCALL W_DROP
+        STLINE  TS_t33ct               ; ' TA33 CREATE_TASK -> task_addr
+        lda     TOSL
+        sta     T33B
+        lda     TOSH
+        sta     T33B+1
+        ; attach: mem[task+TCB_SEM] = &SEM_data
+        clc
+        lda     T33B
+        adc     #TCB_SEM
+        sta     SCR1
+        lda     T33B+1
+        adc     #0
+        sta     SCR2
+        ldy     #0
+        lda     T33A
+        sta     (SCR1),Y
+        iny
+        lda     T33A+1
+        sta     (SCR1),Y
+        STLINE  TS_addtask              ; ADD_TASK links TA33 (pops task_addr)
+        STLINE  TS_t33pause            ; main yields; TA33 blocked (*sem==0)
+        STLINE  TS_t33va
+        lda     TOSL
+        bne     st_t33fail             ; VA33 must still be 0
+        XCALL W_DROP
+        STLINE  TS_t33sig              ; "SEM 1 !" -> *sem = 1
+        STLINE  TS_t33pause            ; PAUSE -> TA33 runs & halts
+        STLINE  TS_t33va
+        lda     TOSL
+        cmp     #1
+        bne     st_t33fail
+        XCALL W_DROP
+        bra     st_t33done
+st_t33fail:
+        jsr     st_fail
+st_t33done:
+        ; --- T34: MS delay ---
+        ; MAIN sleeps via "50 MS": the scheduler busy-waits on the
+        ; 100Hz timer until wake_at, so t2 - t1 >= 50. The timer is
+        ; real-time (SDL_GetTicks) even headless. t1 is stashed in
+        ; DP0 ($10/$11), which survives EXEC_LINE/NUMBER (they
+        ; clobber SCR1-SCR4).
+        lda     #34
+        sta     CURTEST
+        jsr     GET_MS                ; SV = ms (t1)
+        lda     SVL
+        sta     DP0L
+        lda     SVH
+        sta     DP0H
+        STLINE  TS_t34ms              ; 50 MS
+        jsr     GET_MS                ; SV = ms (t2)
+        sec
+        lda     SVL
+        sbc     DP0L
+        sta     SCR1                  ; diff lo
+        lda     SVH
+        sbc     DP0H
+        sta     SCR2                  ; diff hi
+        lda     SCR2
+        bne     st_t34ok              ; diff >= 256ms: definitely >= 50
+        lda     SCR1
+        cmp     #50
+        bcc     st_t34fail
+st_t34ok:
+        bra     st_t34done
+st_t34fail:
+        jsr     st_fail
+st_t34done:
+
+        ; --- report ---
+        lda     TESTFAIL
+        bne     st_report_fail
+        ; print "FORTH SELF-TEST: PASS"
+        ldx     #0
+st_pp:
+        lda     PASS_MSG,X
+        beq     st_pp_done
+        jsr     DEBUG_EMIT
+        inx
+        jmp     st_pp
+st_pp_done:
+        rts
+st_report_fail:
+        ldx     #0
+st_pf:
+        lda     FAIL_MSG,X
+        beq     st_pf_done
+        jsr     DEBUG_EMIT
+        inx
+        jmp     st_pf
+st_pf_done:
+        rts
+
+st_fail:
+        inc     TESTFAIL
+        ; emit the failing test number ('1'..'9') on the debug port
+        txa
+        pha
+        ldx     CURTEST
+        txa
+        clc
+        adc     #'0'
+        jsr     DEBUG_EMIT
+        pla
+        tax
+        rts
+
+st_push5:
+        lda     #5
+        jsr     st_pushv
+        rts
+st_push3:
+        lda     #3
+        jsr     st_pushv
+        rts
+st_push6:
+        lda     #6
+        jsr     st_pushv
+        rts
+st_push7:
+        lda     #7
+        jsr     st_pushv
+        rts
+st_push20:
+        lda     #20
+        jsr     st_pushv
+        rts
+; T19 helper: write the 4 header bytes at (SVL/SVH) plus the
+; 16-byte TS_badbody into a new file "forthbad" (create/
+; truncate). Returns A=0 on success, A=1 on any I/O failure.
+st_t19_wr:
+        lda     #<TS_badn
+        sta     SCRPTL
+        lda     #>TS_badn
+        sta     SCRPTH
+        jsr     COPYNAM                   ; NAMBUF <- "FORTHBAD"
+        lda     #3                        ; create / truncate
+        sta     FMODE
+        jsr     F_OPEN
+        lda     FERR
+        bne     st_tw_fail
+        lda     #FCHAN
+        sta     API_PARAMS+0
+        lda     SVL
+        sta     API_PARAMS+1
+        lda     SVH
+        sta     API_PARAMS+2
+        lda     #4
+        sta     API_PARAMS+3
+        lda     #0
+        sta     API_PARAMS+4
+        lda     #FN_FILE_WRITE
+        jsr     FIO_TRIGGER
+        lda     API_ERROR
+        bne     st_tw_close
+        ; the 16-byte body
+        lda     #<TS_badbody
+        sta     API_PARAMS+1
+        lda     #>TS_badbody
+        sta     API_PARAMS+2
+        lda     #16
+        sta     API_PARAMS+3
+        lda     #0
+        sta     API_PARAMS+4
+        lda     #FN_FILE_WRITE
+        jsr     FIO_TRIGGER
+        lda     API_ERROR
+        bne     st_tw_close
+        jsr     F_CLOSE
+        lda     #0
+        rts
+st_tw_fail:
+        lda     #1
+        rts
+st_tw_close:
+        jsr     F_CLOSE
+        lda     #1
+        rts
+
+; T19 helper: write the 4 header bytes at (SVL/SVH) plus a body
+; of (header.DP - DICT_END) bytes filled with $A5 at EDCBT, into
+; "forthbad" (create/truncate). Returns A=0 success, A=1 fail.
+st_t19_wr_big:
+        sec
+        ldy     #0
+        lda     (SVL),Y                   ; count = header.DP - DICT_END
+        sbc     #<DICT_END
+        sta     SCR1
+        iny
+        lda     (SVL),Y
+        sbc     #>DICT_END
+        sta     SCR2
+        lda     #<TS_badn
+        sta     SCRPTL
+        lda     #>TS_badn
+        sta     SCRPTH
+        jsr     COPYNAM
+        lda     #3
+        sta     FMODE
+        jsr     F_OPEN
+        lda     FERR
+        bne     st_tw_fail
+        lda     #FCHAN
+        sta     API_PARAMS+0
+        lda     SVL
+        sta     API_PARAMS+1
+        lda     SVH
+        sta     API_PARAMS+2
+        lda     #4
+        sta     API_PARAMS+3
+        lda     #0
+        sta     API_PARAMS+4
+        lda     #FN_FILE_WRITE
+        jsr     FIO_TRIGGER
+        lda     API_ERROR
+        bne     st_tw_close
+        ; fill EDCBT with count bytes of $A5 (page at a time)
+        lda     #<EDTXTBASE
+        sta     EDSRC
+        lda     #>EDTXTBASE
+        sta     EDSRC+1
+        lda     SCR1
+        sta     EDCNT
+        lda     SCR2
+        sta     EDCNT+1
+twb_fill:
+        lda     EDCNT
+        ora     EDCNT+1
+        beq     twb_filled
+        lda     #$A5
+        ldy     #0
+        sta     (EDSRC),Y
+        inc     EDSRC
+        bne     twb_nohi
+        inc     EDSRC+1
+twb_nohi:
+        sec
+        lda     EDCNT
+        bne     twb_dlo
+        dec     EDCNT+1
+twb_dlo:
+        dec     EDCNT
+        jmp     twb_fill
+twb_filled:
+        ; write the body from EDCBT
+        lda     #<EDTXTBASE
+        sta     API_PARAMS+1
+        lda     #>EDTXTBASE
+        sta     API_PARAMS+2
+        lda     SCR1
+        sta     API_PARAMS+3
+        lda     SCR2
+        sta     API_PARAMS+4
+        lda     #FN_FILE_WRITE
+        jsr     FIO_TRIGGER
+        lda     API_ERROR
+        bne     st_twb2_close
+        jsr     F_CLOSE
+        lda     #0
+        rts
+st_twb2_close:
+        jsr     F_CLOSE
+        lda     #1
+        rts
+; T19: DP/LAST must still equal the known baseline (boot-time
+; DICT_END / LAST_WORD) after a junk-header LOAD. Returns
+; A=0 when untouched, A=1 (and records the failure) otherwise.
+st_t19_check:
+        lda     DPL
+        cmp     #<DICT_END
+        bne     st_t19_bad
+        lda     DPH
+        cmp     #>DICT_END
+        bne     st_t19_bad
+        lda     LASTL
+        cmp     #<LAST_WORD
+        bne     st_t19_bad
+        lda     LASTH
+        cmp     #>LAST_WORD
+        bne     st_t19_bad
+        lda     #0
+        rts
+st_t19_bad:
+        jsr     st_fail
+        lda     #1
+        rts
+
+st_pushv:
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jmp     PUSH
+
+;***************************************************************
+; Test data and messages (placed BEFORE the dictionary so the
+; runtime dictionary pointer, which grows up from DICT_END, never
+; overwrites them).
+;***************************************************************
+PASS_MSG:
+        .text "FORTH SELF-TEST: PASS"
+        .byte 0
+FAIL_MSG:
+        .text "FORTH SELF-TEST: FAIL"
+        .byte 0
+
+; status-bar text shown by the editor (group 13 reads [len][chars])
+EDSTATBUF:
+        .text "FORTH EDITOR -- ESC RUNS"
+        .byte 0
+
+; inputs for the self-test (NUL-terminated; ST_SET length-prefixes)
+TS_dup:     .text "DUP"
+            .byte 0
+TS_edit:    .text "EDIT"
+            .byte 0
+TS_t14:     .text "1 2 +"
+            .byte 0
+TS_words:   .text "WORDS"
+            .byte 0
+; T17: exact expected WORDS output (newest first, one leading
+; space per name, then NUL). Must mirror the DEFW chain below.
+TS_words_exp:
+            .text " MS PAUSE ADD_TASK CREATE_TASK I R> >R"
+            .text " VARIABLE ALLOT HERE ' MS? WORDS EDIT LOAD"
+            .text " SAVE LOOP DO UNTIL BEGIN THEN ELSE IF ; :"
+            .text " BASE! DEC HEX U. . TYPE KEY SPACE CR EMIT C!"
+            .text " C@ ! @ NIP OVER SWAP DROP DUP U< = * NEGATE"
+            .text " - +"
+            .byte 0
+; T18: 70-char word ("0123456789" x 7). With the R1 fix WORD must
+; cap the NAMBUF count at 63 and never touch zero page above $9F.
+TS_longword:
+            .text "0123456789"
+            .text "0123456789"
+            .text "0123456789"
+            .text "0123456789"
+            .text "0123456789"
+            .text "0123456789"
+            .text "0123456789"
+            .byte 0
+; T19: junk-header file name + the two bad headers. Junk #1 has
+; an in-range DP but LAST above it; junk #2 has DP one past
+; EDTXTBASE. Both files carry a COMPLETE body (16 bytes / full
+; count) so that pre-R3 code would really restore the bad
+; DP/LAST -- otherwise the body read would fail first and hide
+; the bug.
+TS_badn:
+            .text "forthbad"
+            .byte 0
+TS_loadbad: .text "LOAD forthbad"
+            .byte 0
+TS_badhdr1: .byte <(DICT_END+$10), >(DICT_END+$10), $FF, $FF
+                                       ; DP in range, LAST = $FFFF
+TS_badhdr2: .byte $01, $40, $00, $40   ; DP = $4001, LAST = $4000
+TS_badbody: .fill 16, $A5              ; junk #1 body (16 bytes)
+TS_42:      .text "42"
+            .byte 0
+TS_defTADD: .text ": TADD 2 3 + ;"
+            .byte 0
+TS_runTADD: .text "TADD"
+            .byte 0
+TS_defTIF:  .text ": TIF 1 IF 77 THEN ;"
+            .byte 0
+TS_runTIF:  .text "TIF"
+            .byte 0
+TS_defTSL:  .text ": TSL 99 ;"
+            .byte 0
+TS_runTSL:  .text "TSL"
+            .byte 0
+TS_save:    .text "SAVE forthtmp"
+            .byte 0
+TS_load:    .text "LOAD forthtmp"
+            .byte 0
+; T25: nested colon definitions
+TS_defDBL:  .text ": DOUBLE 2 * ;"
+            .byte 0
+TS_defQUAD: .text ": QUAD DOUBLE DOUBLE ;"
+            .byte 0
+TS_runQUAD: .text "5 QUAD"
+            .byte 0
+
+; Phase 3 test lines
+TS_tick:    .text "' TADD"
+            .byte 0
+TS_hereallot: .text "HERE 3 ALLOT"
+            .byte 0
+TS_defvar:  .text "VARIABLE T28V"
+            .byte 0
+TS_varstore: .text "T28V 42 !"
+            .byte 0
+TS_varfetch: .text "T28V @"
+            .byte 0
+TS_t28v:    .text "T28V"
+            .byte 0
+TS_tor:     .text ">R"
+            .byte 0
+TS_fromr:   .text "R>"
+            .byte 0
+TS_defT30:  .text ": T30 0 5 0 DO I + LOOP ;"
+            .byte 0
+TS_runT30:  .text "T30"
+            .byte 0
+TS_msq:     .text "MS?"
+            .byte 0
+
+; Phase-5 multitasking tests (T32-T34). Task bodies use "1 +"
+; (there is no 1+ word). Every test uses fresh variable names so
+; no state leaks between tests. CREATE_TASK defaults every task to
+; priority 10, so T32 pokes TCB_PRIO (1 and 5) before ADD_TASK and
+; adds B first: correct priority sorting then yields [A,B,MAIN]
+; (A runs first), while plain append-at-tail would yield [B,A,MAIN]
+; and fail the ordering check.
+TS_t32vars:
+            .text "VARIABLE VA32 VARIABLE VB32 VARIABLE ORD32 VARIABLE VC32"
+            .text " VA32 0 ! VB32 0 ! ORD32 0 ! VC32 0 !"
+            .byte 0
+TS_t32ta:
+            .text ": TA32 VA32 @ 1 + VA32 SWAP ! ORD32 1 ! PAUSE ;"
+            .byte 0
+TS_t32tb:
+            .text ": TB32 VB32 @ 1 + VB32 SWAP ! ORD32 @ VC32 SWAP ! PAUSE ;"
+            .byte 0
+TS_t32ctb:  .text "' TB32 CREATE_TASK"
+            .byte 0
+TS_t32cta:  .text "' TA32 CREATE_TASK"
+            .byte 0
+TS_addtask: .text "ADD_TASK"
+            .byte 0
+TS_t32pause:
+            .text "PAUSE"
+            .byte 0
+TS_t32va:   .text "VA32 @"
+            .byte 0
+TS_t32vb:   .text "VB32 @"
+            .byte 0
+TS_t32vc:   .text "VC32 @"
+            .byte 0
+TS_t33setup:
+            .text "VARIABLE VA33 VA33 0 ! VARIABLE SEM SEM 0 !"
+            .byte 0
+TS_t33ta:
+            .text ": TA33 VA33 @ 1 + VA33 SWAP ! ;"
+            .byte 0
+TS_t33sem:  .text "SEM"
+            .byte 0
+TS_t33ct:   .text "' TA33 CREATE_TASK"
+            .byte 0
+TS_t33pause:
+            .text "PAUSE"
+            .byte 0
+TS_t33va:   .text "VA33 @"
+            .byte 0
+TS_t33sig:  .text "SEM 1 !"
+            .byte 0
+TS_t34ms:   .text "50 MS"
+            .byte 0
+
+; editor self-test (T12) line contents, copied into EDLINEBUF
+TS_edAB:    .text "AB"
+            .byte 0
+TS_edCDE:   .text "CDE"
+            .byte 0
+TS_edXYZW:  .text "XYZW"
+            .byte 0
+TS_edP:     .text "P"
+            .byte 0
+TS_edQQ:    .text "QQ"
+            .byte 0
+
+; pre-built DTC definition: 5 3 + -> 8. The CFA is the 3-byte
+; "jsr DOCOL"; threaded 2-byte xt cells follow, ending with W_EXIT.
+T6DEF:
+        .byte $20, <DOCOL, >DOCOL    ; CFA: jsr DOCOL
+        .word W_LIT
+        .word 5
+        .word W_LIT
+        .word 3
+        .word W_PLUS
+        .word W_EXIT
+
+; test variable for the DO/LOOP body
+        .byte 0                         ; pad (keep word alignment simple)
+TSTVAR: .word 0
+
+; pre-built DTC definition: TSTVAR:=0; 3 0 DO TSTVAR DUP @ 1+ ! LOOP; TSTVAR @
+T9DEF:
+        .byte $20, <DOCOL, >DOCOL    ; CFA: jsr DOCOL
+        .word W_LIT
+        .word TSTVAR                ; push &TSTVAR
+        .word W_LIT
+        .word 0
+        .word W_STORE                ; TSTVAR := 0
+        .word W_LIT
+        .word 3                      ; limit
+        .word W_LIT
+        .word 0                      ; index
+        .word W_DO_R
+T9LOOP:
+        .word W_LIT
+        .word TSTVAR                ; push &TSTVAR
+        .word W_DUP
+        .word W_FETCH                ; @ -> val
+        .word W_LIT
+        .word 1
+        .word W_PLUS                 ; + -> val+1
+        .word W_STORE                ; ! -> TSTVAR := val+1
+        .word W_LOOP_R
+        .word W_BRANCH
+        .word T9LOOP                ; LOOP -> T9LOOP
+        .word W_LIT
+        .word TSTVAR                ; push &TSTVAR
+        .word W_FETCH                ; @ -> TOS = TSTVAR
+        .word W_EXIT
+
+;***************************************************************
+; MAIN_TCB: the boot task's control block (Phase 4). Reserved
+; here (below DICT_END) so WORDS_BUILD's unbounded WRDBUF (at
+; $0640, grows with the dictionary) can never reach it; the doc's
+; $0700 suggestion would collide. .fill keeps it zero-filled in
+; the image; FORTH_INIT sets PRIO/NEXT and the list pointers.
+;***************************************************************
+MAIN_TCB:
+        .fill 108,0
+
+;***************************************************************
+; Dictionary. Header: [link:2][len:1][name][cfa:2].
+; len bit6 ($40) = immediate (compile-time execution).
+; Each entry links to the previous; LAST_WORD = the final header.
+;***************************************************************
+DEFW .macro pl, ln, cfa, nm
+        .word \pl
+        .byte \ln
+        .text \nm
+        .word \cfa
+.endm
+
+H_PLUS:    DEFW 0,             1,        W_PLUS,    "+"
+H_MINUS:   DEFW H_PLUS,        1,        W_MINUS,   "-"
+H_NEGATE:  DEFW H_MINUS,       6,        W_NEGATE,  "NEGATE"
+H_MUL:     DEFW H_NEGATE,      1,        W_MUL,     "*"
+H_EQ:      DEFW H_MUL,         1,        W_EQUAL,   "="
+H_ULESS:   DEFW H_EQ,          2,        W_ULESS,   "U<"
+H_DUP:     DEFW H_ULESS,       3,        W_DUP,     "DUP"
+H_DROP:    DEFW H_DUP,         4,        W_DROP,    "DROP"
+H_SWAP:    DEFW H_DROP,        4,        W_SWAP,    "SWAP"
+H_OVER:    DEFW H_SWAP,        4,        W_OVER,    "OVER"
+H_NIP:     DEFW H_OVER,        3,        W_NIP,     "NIP"
+H_FETCH:   DEFW H_NIP,         1,        W_FETCH,   "@"
+H_STORE:   DEFW H_FETCH,       1,        W_STORE,   "!"
+H_CFETCH:  DEFW H_STORE,       2,        W_CFETCH,  "C@"
+H_CSTORE:  DEFW H_CFETCH,      2,        W_CSTORE,  "C!"
+H_EMIT:    DEFW H_CSTORE,      4,        W_EMIT,    "EMIT"
+H_CR:      DEFW H_EMIT,        2,        W_CR,      "CR"
+H_SPACE:   DEFW H_CR,          5,        W_SPACE,   "SPACE"
+H_KEY:     DEFW H_SPACE,       3,        W_KEY,     "KEY"
+H_TYPE:    DEFW H_KEY,         4,        W_TYPE,    "TYPE"
+H_DOT:     DEFW H_TYPE,        1,        W_DOT,     "."
+H_UDOT:    DEFW H_DOT,         2,        W_UDOT,    "U."
+H_HEX:     DEFW H_UDOT,        3,        W_HEX,     "HEX"
+H_DEC:     DEFW H_HEX,         3,        W_DEC,     "DEC"
+H_SETBASE: DEFW H_DEC,         5,        W_SETBASE, "BASE!"
+H_COLON:   DEFW H_SETBASE,     1,        W_COLON,   ":"
+H_SEMI:    DEFW H_COLON,       1|$40,    W_SEMI,    ";"
+H_IF:      DEFW H_SEMI,        2|$40,    W_IF,      "IF"
+H_ELSE:    DEFW H_IF,          4|$40,    W_ELSE,    "ELSE"
+H_THEN:    DEFW H_ELSE,        4|$40,    W_THEN,    "THEN"
+H_BEGIN:   DEFW H_THEN,        5|$40,    W_BEGIN,   "BEGIN"
+H_UNTIL:   DEFW H_BEGIN,       5|$40,    W_UNTIL,   "UNTIL"
+H_DO:      DEFW H_UNTIL,       2|$40,    W_DO_C,    "DO"
+H_LOOP:    DEFW H_DO,          4|$40,    W_LOOP_C,  "LOOP"
+H_SAVE:    DEFW H_LOOP,        4,        W_SAVE,    "SAVE"
+H_LOAD:    DEFW H_SAVE,        4,        W_LOAD,    "LOAD"
+H_EDIT:    DEFW H_LOAD,        4,        W_EDIT,    "EDIT"
+H_WORDS:   DEFW H_EDIT,        5,        W_WORDS,   "WORDS"
+H_MSQ:     DEFW H_WORDS,       3,        W_MSQ,     "MS?"
+H_TICK:    DEFW H_MSQ,         1,        W_TICK,    "'"
+H_HERE:    DEFW H_TICK,        4,        W_HERE,    "HERE"
+H_ALLOT:   DEFW H_HERE,        5,        W_ALLOT,   "ALLOT"
+H_VAR:     DEFW H_ALLOT,       8,        W_VAR,     "VARIABLE"
+H_TO_R:    DEFW H_VAR,         2,        W_TO_R,    ">R"
+H_FROM_R:  DEFW H_TO_R,        2,        W_FROM_R,  "R>"
+H_I:       DEFW H_FROM_R,      1,        W_I,       "I"
+H_CTASK:   DEFW H_I,           11,       W_CREATE_TASK, "CREATE_TASK"
+H_ADDT:    DEFW H_CTASK,       8,        W_ADD_TASK,   "ADD_TASK"
+H_PAUSE:   DEFW H_ADDT,        5,        W_PAUSE,      "PAUSE"
+H_MS:      DEFW H_PAUSE,       2,        W_MS,         "MS"
+
+LAST_WORD = H_MS
+DICT_END  = *
+
+;***************************************************************
+; End of image.
+;***************************************************************
