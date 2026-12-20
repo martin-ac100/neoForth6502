@@ -125,7 +125,7 @@ PAUSE                                  \ let it run
 | `$0200` | Forth return stack (grows up) |
 | `$4000` | editor text store (grows up; keep clear of the dictionary) |
 | `$BFF0`↓ | data stack (grows down) |
-| `$0100`– | hardware stack (6502) — some variables share this page; see notes in `forth.asm` |
+| `$0100`– | hardware stack (6502) — this page is reserved exclusively for the stack; no Forth variables live here |
 
 Zero page: TOS mirrored at `$00`–`$01`, DSP `$02`–`$03`, SV `$04`–`$05`,
 Forth-RS pointer `$06`–`$07`, `BASE`/`STATE` `$08`–`$09`, the DTC work

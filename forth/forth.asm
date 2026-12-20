@@ -298,7 +298,7 @@ FORTH_INIT:
         ; --- Phase 4: scheduler boot ---
         lda     #10
         sta     MAIN_TCB+TCB_PRIO
-        sta     MAIN_TCB+TCB_PRIO+1
+        stz     MAIN_TCB+TCB_PRIO+1
         stz     MAIN_TCB+TCB_WAKE
         stz     MAIN_TCB+TCB_WAKE+1
         stz     MAIN_TCB+TCB_SEM
@@ -669,17 +669,33 @@ W_TYPE:
         sta     JSRPL
         lda     TOSH
         sta     JSRPH               ; JSRPL/H = source address
-        ldy     #0
+        lda     SVH
+        ora     SVL
+        beq     ty_done             ; u == 0: print nothing
+        clc
+        lda     JSRPL
+        adc     SVL
+        sta     SCR1
+        lda     JSRPH
+        adc     SVH
+        sta     SCR2                ; SCR1/2 = end = addr + u
 ty_loop:
-        cpy     SVH
-        bne     ty_go               ; u > 255: keep going
-        cpy     SVL
-        beq     ty_done
-ty_go:  lda     (JSRPL),Y
+        ldy     #0
+ty_char:
+        lda     (JSRPL),Y
         jsr     WriteCharacter
-        iny
-        jmp     ty_loop
+        inc     JSRPL               ; advance source (WriteCharacter
+        bne     ty_next             ; preserves JSRPL/H = $0A/$0B)
+        inc     JSRPH
+ty_next:
+        lda     JSRPL               ; 16-bit end compare: the old
+        cmp     SCR1                ; "cpy SVH" exit never fired for
+        bne     ty_loop             ; 1 <= u <= 255 (SVH == 0) and the
+        lda     JSRPH               ; loop ran away past the buffer
+        cmp     SCR2
+        bne     ty_loop
 ty_done:
+        jsr     POP                 ; discard addr -- both cells consumed
         jmp     NEXT
 
 ;***************************************************************
@@ -1246,8 +1262,10 @@ el_number:
         jsr     PUSH
         bra     el_loop
 el_error:
+        lda     #'?'
+        jsr     WriteCharacter      ; console: mark the bad word
         lda     #'E'
-        jsr     DEBUG_EMIT
+        jsr     DEBUG_EMIT          ; debug port: same, for logs
         bra     el_loop             ; skip the bad word
 el_done:
         rts
@@ -1677,10 +1695,9 @@ W_TO_R:
 ; R> ( -- n ): move the top of the return stack to TOS.
 W_FROM_R:
         jsr     RSPOP                   ; SV = RS top
-        lda     SVL
-        sta     TOSL
-        lda     SVH
-        sta     TOSH
+        jsr     PUSH                    ; push SV: the item below TOS
+                                        ; must survive (a direct TOSL/H
+                                        ; overwrite would clobber it)
         jmp     NEXT
 
 ; I ( n -- n ): the DO..LOOP index (top of the loop frame).
@@ -1869,21 +1886,36 @@ load_context:
 ; (wake=now) so the scheduler picks the next ready task. The saved
 ; IP is never used again - this task will not be re-selected.
 W_TASK_HALT:
-        ; If CUR is the head, unlink it directly: the walk below
-        ; looks for a node whose ->next is CUR, and the head has
-        ; no such node (it is only referenced from FIRST_TASK), so
-        ; without this check a head task would never be removed and
-        ; would be re-selected with a stale (tramp+4) IP.
+        jsr     ht_unlink           ; remove CUR from the list (if present)
+ht_yield:
+        stz     TOSL
+        stz     TOSH
+        jmp     W_MS
+
+; ht_unlink: remove CUR_TASK from the FIRST_TASK list; no-op when it
+; is not in the list (already removed). jsr/rts-balanced so tests
+; can drive it directly (XCALL ht_unlink) without the scheduler.
+ht_unlink:
+        ; Head check -- 16-bit: a low-byte-only compare would treat
+        ; CUR as the head whenever it merely shares FIRST's low byte,
+        ; clobbering FIRST_TASK with the foreign ->next.
         lda     CUR_TASK
         cmp     FIRST_TASK
         bne     ht_walk
+        lda     CUR_TASK+1
+        cmp     FIRST_TASK+1
+        bne     ht_walk
+        ; CUR is the head: FIRST_TASK = CUR->next. The walk below
+        ; looks for a node whose ->next is CUR, and the head has no
+        ; such node (it is only referenced from FIRST_TASK), so it
+        ; can never remove the head itself.
         ldy     #TCB_NEXT
         lda     (CUR_TASK),Y
         sta     FIRST_TASK
         iny
         lda     (CUR_TASK),Y
         sta     FIRST_TASK+1
-        bra     ht_yield
+        rts
 ht_walk:
         lda     FIRST_TASK
         sta     TMP_TASK
@@ -1897,7 +1929,7 @@ ht_loop:
         lda     (TMP_TASK),Y
         sta     SCR2                ; SCR1/2 = TMP->next
         ora     SCR1
-        beq     ht_yield            ; not in list (already removed): just yield
+        beq     ht_rts              ; not in list (already removed)
         lda     SCR1
         cmp     CUR_TASK
         bne     ht_next
@@ -1917,22 +1949,22 @@ ht_loop:
         iny
         lda     SCR4
         sta     (TMP_TASK),Y
-        bra     ht_yield
+ht_rts:
+        rts
 ht_next:
         lda     SCR1
         sta     TMP_TASK
         lda     SCR2
         sta     TMP_TASK+1
         jmp     ht_loop
-ht_yield:
-        stz     TOSL
-        stz     TOSH
-        jmp     W_MS
 
 ; W_CREATE_TASK ( xt -- task_addr ): allocate and initialize a 108-byte
 ; TCB plus a 4-byte trampoline [xt][W_TASK_HALT] at DP.
 W_CREATE_TASK:
-        jsr     POP                 ; SV = xt
+        lda     TOSL                ; SV = xt -- read TOS directly: a POP
+        sta     SVL                 ; would move the item below xt into
+        lda     TOSH                ; TOS, where the task_addr result
+        sta     SVH                 ; below would clobber it
         lda     DPL                 ; task_addr = DP
         sta     SCR1
         lda     DPH
@@ -2039,8 +2071,8 @@ W_CREATE_TASK:
         iny
         lda     SCR4
         sta     (SCR1),Y
-        ; result: overwrite TOS (the cell below xt, left by the
-        ; initial POP) with task_addr -> ( xt -- task_addr )
+        ; result: overwrite TOS (the xt slot) with task_addr; the
+        ; item below xt is preserved -> ( xt -- task_addr )
         lda     SCR1
         sta     TOSL
         lda     SCR2
@@ -3367,6 +3399,15 @@ STLINE .macro str
         jsr     EXEC_LINE
 .endm
 
+; FAILJMP: use directly after a cmp whose Z flag decides the check:
+; Z=1 (ok) falls through, Z=0 jumps (unlimited range) to \lbl --
+; for checks whose fail stub is further away than a bne can reach.
+FAILJMP .macro lbl
+        beq     fj_ok\@
+        jmp     \lbl
+fj_ok\@:
+.endm
+
 ; SETPRIO: TOS = task_addr; set TCB_PRIO = val (val < 256).
 ; CREATE_TASK defaults every task to priority 10, so tests that
 ; need a specific priority poke it here before ADD_TASK.
@@ -3393,8 +3434,6 @@ SETPRIO .macro val
 ;***************************************************************
 TESTFAIL = $030D
 SELF_TEST:
-        lda     #'S'
-        jsr     DEBUG_EMIT
         lda     #0
         sta     TESTFAIL
 
@@ -3412,8 +3451,6 @@ SELF_TEST:
 st_t1ok:
         XCALL W_DROP
 st_t1done:
-        lda     #'a'
-        jsr     DEBUG_EMIT
 
         ; --- T2: 20 6 - = 14 ---
         lda     #2
@@ -3499,8 +3536,6 @@ st_t5done:
 st_t6ok:
         XCALL W_DROP
 st_t6done:
-        lda     #'b'
-        jsr     DEBUG_EMIT
 
         ; --- T7: compiler -- define TADD, run it, expect 5 ---
         lda     #7
@@ -3566,8 +3601,6 @@ st_t8done:
 st_t9ok:
         XCALL W_DROP
 st_t9done:
-        lda     #'c'
-        jsr     DEBUG_EMIT
 
         ; --- T10: SAVE/LOAD file round-trip ---
         ; Define TSL, check it runs, SAVE it, forget the runtime
@@ -3637,8 +3670,6 @@ st_t9done:
 st_t10nf:
         jsr     st_fail
 st_t10done:
-        lda     #'h'
-        jsr     DEBUG_EMIT
 
         ; --- T11: group-13 editor protocol handshake ---
         ; 13,1 must return EX_INITIALISE; supplying a line count and
@@ -4046,8 +4077,6 @@ st_t18done:
 st_t19nf:
         jsr     st_fail
 st_t19done:
-        lda     #'d'
-        jsr     DEBUG_EMIT
 
         ; --- T20: 6 7 * = 42. W_MUL used to shift the MULTIPLIER left
         ; and test bit 0, so it added the multiplicand at most once
@@ -4256,16 +4285,25 @@ st_t26done:
         sta     SCRPTH
         jsr     ST_SET
         jsr     EXEC_LINE                 ; HERE 3 ALLOT -> DP += 3
-        ; DP - 3 == DP0 (SBC propagates the borrow into the hi byte;
-        ; an ADC #0 here would instead add the carry left by CMP)
+        ; DP - 3 == DP0. The two SBCs must stay ADJACENT: a CMP
+        ; between them clobbers the borrow (the 6502's CMP updates C
+        ; to "A >= V"), so a following "sbc #0" would propagate the
+        ; CMP's carry instead of the real borrow -- the check then
+        ; fails whenever DP0's low byte is >= $FD (first SBC borrows).
+        ; Compute both bytes of DP-3 into SCR1/2 first (they are free
+        ; here: UDMOD's clobbering happens inside EXEC_LINE), then
+        ; compare. This is the regression test for that carry bug.
         sec
         lda     DPL
         sbc     #3
-        cmp     DP0L
-        bne     st_t27fail
+        sta     SCR1                      ; low byte of DP-3
         lda     DPH
-        sbc     #0
+        sbc     #0                        ; borrow from above still live
+        sta     SCR2                      ; high byte of DP-3
         cmp     DP0H
+        bne     st_t27fail
+        lda     SCR1
+        cmp     DP0L
         bne     st_t27fail
         bra     st_t27done
 st_t27fail:
@@ -4309,14 +4347,21 @@ st_t27done:
 st_t28fail:
         jsr     st_fail
 st_t28done:
-        ; --- T29: >R / R> -- 7 survives the round trip ---
+        ; --- T29: >R / R> -- 7 survives the round trip AND the
+        ; sentinel below it survives (R> must PUSH; a direct TOSL/H
+        ; overwrite would clobber the 99) ---
         lda     #29
         sta     CURTEST
+        lda     #99
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH                      ; stack: 99
         lda     #7
         sta     SVL
         lda     #0
         sta     SVH
-        jsr     PUSH                      ; stack: 7
+        jsr     PUSH                      ; stack: 99, 7
         lda     #<TS_tor
         sta     SCRPTL
         lda     #>TS_tor
@@ -4328,14 +4373,19 @@ st_t28done:
         lda     #>TS_fromr
         sta     SCRPTH
         jsr     ST_SET
-        jsr     EXEC_LINE                 ; R> -> TOS = 7
+        jsr     EXEC_LINE                 ; R> -> TOS = 7, 99 below
         lda     TOSL
         cmp     #7
-        beq     st_t29ok
-        jsr     st_fail
+        bne     st_t29fail
+        ldy     #0
+        lda     (DSPL),Y                  ; the sentinel must survive
+        cmp     #99
+        bne     st_t29fail
+        XCALL W_DROP                      ; drop 7
+        XCALL W_DROP                      ; drop 99
         bra     st_t29done
-st_t29ok:
-        XCALL W_DROP
+st_t29fail:
+        jsr     st_fail
 st_t29done:
         ; --- T30: I -- 0 5 0 DO I + LOOP -> 10 ---
         lda     #30
@@ -4399,9 +4449,21 @@ st_t31done:
         STLINE  TS_t32vars
         STLINE  TS_t32ta
         STLINE  TS_t32tb
+        lda     #77                   ; sentinel: CREATE_TASK must
+        sta     SVL                   ; preserve the item below xt
+        lda     #0
+        sta     SVH
+        jsr     PUSH
         STLINE  TS_t32ctb               ; ' TB32 CREATE_TASK -> task_B
+        ldy     #0
+        lda     (DSPL),Y                  ; sentinel must survive
+        cmp     #77
+        beq     st_t32s1
+        jmp     st_t32fail
+st_t32s1:
         SETPRIO 5
-        STLINE  TS_addtask              ; ADD_TASK (B)
+        STLINE  TS_addtask              ; ADD_TASK (B) -- pops task_B
+        XCALL W_DROP                      ; drop the sentinel
         STLINE  TS_t32cta               ; ' TA32 CREATE_TASK -> task_A
         SETPRIO 1
         STLINE  TS_addtask              ; ADD_TASK (A)
@@ -4440,6 +4502,11 @@ st_t32done:
         lda     TOSH
         sta     T33A+1
         XCALL W_DROP
+        lda     #77                   ; sentinel: CREATE_TASK must
+        sta     SVL                   ; preserve the item below xt
+        lda     #0
+        sta     SVH
+        jsr     PUSH
         STLINE  TS_t33ct               ; ' TA33 CREATE_TASK -> task_addr
         lda     TOSL
         sta     T33B
@@ -4459,11 +4526,20 @@ st_t32done:
         iny
         lda     T33A+1
         sta     (SCR1),Y
+        ldy     #0
+        lda     (DSPL),Y                  ; sentinel must survive
+        cmp     #77
+        beq     st_t33s1
+        jmp     st_t33fail
+st_t33s1:
         STLINE  TS_addtask              ; ADD_TASK links TA33 (pops task_addr)
+        XCALL W_DROP                      ; drop the sentinel
         STLINE  TS_t33pause            ; main yields; TA33 blocked (*sem==0)
         STLINE  TS_t33va
         lda     TOSL
-        bne     st_t33fail             ; VA33 must still be 0
+        beq     st_t33c1
+        jmp     st_t33fail             ; VA33 must still be 0
+st_t33c1:
         XCALL W_DROP
         STLINE  TS_t33sig              ; "SEM 1 !" -> *sem = 1
         STLINE  TS_t33pause            ; PAUSE -> TA33 runs & halts
@@ -4508,6 +4584,146 @@ st_t34ok:
 st_t34fail:
         jsr     st_fail
 st_t34done:
+        ; --- T35: the boot task's priority is 10 in BOTH bytes.
+        ; FORTH_INIT used to store #10 into the high byte too,
+        ; making MAIN's priority $0A0A instead of 10. ---
+        lda     #35
+        sta     CURTEST
+        lda     MAIN_TCB+TCB_PRIO
+        cmp     #10
+        bne     st_t35fail
+        lda     MAIN_TCB+TCB_PRIO+1
+        bne     st_t35fail
+        bra     st_t35done
+st_t35fail:
+        jsr     st_fail
+st_t35done:
+        ; --- T36: ht_unlink (the W_TASK_HALT list surgery, driven
+        ; directly without the scheduler). a) a CUR that merely
+        ; shares the head's LOW byte must be rejected -- the head
+        ; check is 16-bit; a low-byte-only compare clobbers
+        ; FIRST_TASK with the foreign ->next. b) the mid-list
+        ; splice still removes a task that is not the head. ---
+        lda     #36
+        sta     CURTEST
+        ; a) fake TCB on page $3F (free RAM: above the image and
+        ; the runtime dictionary, below the $4000 editor store),
+        ; NEXT = 0; CUR = fake with MAIN's low byte
+        lda     MAIN_TCB
+        sta     SCR1                    ; lo byte: shared with the fake
+        lda     #$3F
+        sta     SCR2                    ; fake page
+        clc
+        lda     SCR1
+        adc     #TCB_NEXT
+        sta     SCR3
+        lda     SCR2
+        adc     #0
+        sta     SCR4                    ; SCR3/4 = &fake->next
+        ldy     #0
+        lda     #0
+        sta     (SCR3),Y
+        iny
+        sta     (SCR3),Y                ; fake->next = 0
+        lda     SCR1
+        sta     CUR_TASK
+        lda     SCR2
+        sta     CUR_TASK+1
+        XCALL ht_unlink                 ; must be a no-op
+        lda     FIRST_TASK
+        cmp     #<MAIN_TCB
+        FAILJMP  st_t36fail
+        lda     FIRST_TASK+1
+        cmp     #>MAIN_TCB
+        FAILJMP  st_t36fail
+        ; b) build [Y, X, MAIN]: two tasks, both added (prio 10 <=
+        ; head's 10 -> head-insert each time); X ends up mid-list
+        lda     #<W_DROP
+        sta     SVL
+        lda     #>W_DROP
+        sta     SVH
+        jsr     PUSH                    ; xt (never executed here)
+        XCALL W_CREATE_TASK             ; TOS = task_X
+        lda     TOSL
+        sta     DP0L                    ; stash task_X (DP0 free: T34 done)
+        lda     TOSH
+        sta     DP0H
+        XCALL W_ADD_TASK                ; list [X, MAIN]
+        lda     #<W_DROP
+        sta     SVL
+        lda     #>W_DROP
+        sta     SVH
+        jsr     PUSH
+        XCALL W_CREATE_TASK             ; TOS = task_Y
+        lda     TOSL
+        sta     T33A                    ; stash task_Y (T33 free)
+        lda     TOSH
+        sta     T33A+1
+        XCALL W_ADD_TASK                ; list [Y, X, MAIN]
+        ; unlink X (mid-list): the walk must splice it out
+        lda     DP0L
+        sta     CUR_TASK
+        lda     DP0H
+        sta     CUR_TASK+1
+        XCALL ht_unlink
+        lda     FIRST_TASK
+        cmp     T33A                    ; head must be Y now
+        FAILJMP  st_t36fail
+        lda     FIRST_TASK+1
+        cmp     T33A+1
+        FAILJMP  st_t36fail
+        ; Y->next must be MAIN (X spliced out cleanly)
+        clc
+        lda     T33A
+        adc     #TCB_NEXT
+        sta     SCR1
+        lda     T33A+1
+        adc     #0
+        sta     SCR2
+        ldy     #0
+        lda     (SCR1),Y
+        cmp     #<MAIN_TCB
+        FAILJMP  st_t36fail
+        iny
+        lda     (SCR1),Y
+        cmp     #>MAIN_TCB
+        FAILJMP  st_t36fail
+        ; cleanup: unlink Y through the head path, restore CUR = MAIN
+        lda     T33A
+        sta     CUR_TASK
+        lda     T33A+1
+        sta     CUR_TASK+1
+        XCALL ht_unlink                 ; head path: FIRST = Y->next
+        lda     FIRST_TASK
+        cmp     #<MAIN_TCB
+        FAILJMP  st_t36fail
+        lda     FIRST_TASK+1
+        cmp     #>MAIN_TCB
+        FAILJMP  st_t36fail
+        lda     #<MAIN_TCB
+        sta     CUR_TASK
+        lda     #>MAIN_TCB
+        sta     CUR_TASK+1
+        bra     st_t36done
+st_t36fail:
+        jsr     st_fail
+st_t36done:
+        ; --- T37: TYPE consumes both cells and terminates for every
+        ; u. The old loop's "cpy SVH" exit never fired for 1 <= u <=
+        ; 255 (SVH == 0) and ran away; it also left the addr on the
+        ; stack. 55 pushed below must come back as TOS. ---
+        lda     #37
+        sta     CURTEST
+        STLINE  TS_t37def               ; VARIABLE T37V
+        STLINE  TS_t37type              ; 55 T37V 2 TYPE
+        lda     TOSL
+        cmp     #55
+        bne     st_t37fail
+        XCALL W_DROP
+        bra     st_t37done
+st_t37fail:
+        jsr     st_fail
+st_t37done:
 
         ; --- report ---
         lda     TESTFAIL
@@ -4535,14 +4751,12 @@ st_pf_done:
 
 st_fail:
         inc     TESTFAIL
-        ; emit the failing test number ('1'..'9') on the debug port
+        ; report the failing test number in hex on the debug port
         txa
         pha
         ldx     CURTEST
         txa
-        clc
-        adc     #'0'
-        jsr     DEBUG_EMIT
+        jsr     DEBUG_HEX
         pla
         tax
         rts
@@ -4895,6 +5109,10 @@ TS_t33va:   .text "VA33 @"
 TS_t33sig:  .text "SEM 1 !"
             .byte 0
 TS_t34ms:   .text "50 MS"
+            .byte 0
+TS_t37def:  .text "VARIABLE T37V"
+            .byte 0
+TS_t37type: .text "55 T37V 2 TYPE"
             .byte 0
 
 ; editor self-test (T12) line contents, copied into EDLINEBUF
