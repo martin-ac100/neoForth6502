@@ -2,7 +2,7 @@
 
 Actual layout of the 64 KB 6502 address space used by `forth/forth.asm`
 (FORTHBOOT.neo), verified against the current build's `forth.lbl` labels.
-Addresses in hex. `[test]` = region touched only during the 46-test boot
+Addresses in hex. `[test]` = region touched only during the 47-test boot
 self-test, which runs only in the CI build (`test.sh`, `-D TESTBOOT=1`) — the
 production build (`run.sh`/`make_hw.sh`, `-D TESTBOOT=0`) skips it; interactive
 mode never goes there either way.
@@ -22,7 +22,9 @@ mode never goes there either way.
 ║$0060-$009F  ZP: NAMBUF (63-char upper-case name)                               ║
 ║$00A0-$00A5  ZP: INCPTL/H (INCLUDE walker), INCSVL/H + EDSVL/H (saved           ║
 ║              thread pointers for INCLUDE / EDIT)                               ║
-║$00A6-$00FF  ZP: free                                                           ║
+║$00A6-$00A9  ZP: INCDPL/H + INCLPL/H — INCLUDE DP/LAST rollback at EOF          ║
+║$00AA-$00AF  ZP: fixture-writer + T47 DP scratch (test-only)            [test]  ║
+║$00B0-$00FF  ZP: free                                                           ║
 ╠════════════════════════════════════════════════════════════════════════════════╣
 ║$0100-$01FF  6502 hardware stack (SP starts $FF, grows DOWN)                    ║
 ║$0200-$02FF  Forth return stack (RETBASE, grows UP, 256 B)                      ║
@@ -34,18 +36,18 @@ mode never goes there either way.
 ║$0500-$05FF  TIBBASE (terminal input buffer)                                    ║
 ║$0600-$06FF  HDRBUF, FMODE/FERR, EDLCNT/EDLINENO/EDLEN/EDFOUND/EDCNT            ║
 ║$0700-$07FF  free                                                               ║
-╠═══════════════════ FORTH IMAGE  ($0800-$236D)  —  7,022 B ═════════════════════╣
+╠═══════════════════ FORTH IMAGE  ($0800-$23B5)  —  7,094 B ═════════════════════╣
 ║$0800        entry — FORTHBOOT.neo image starts                                 ║
 ║              code: interpreter, primitives, editor, scheduler,                 ║
 ║              kernel-API wrappers (CI build adds the self-test)                 ║
-║$1FC7        RDLDEF                                                             ║
-║$1FE2        SPAWNDEF                                                           ║
-║$1FF9-$208B  LOGO_DATA (147 B logo bytecode table)                              ║
-║$208C-$20F7  MAIN_TCB (108 B boot-task control block)                           ║
-║$20F8-$2363  static dictionary continues → LAST_WORD (H_SPAWN $2364)            ║
-║$236E        DICT_END = image end                                               ║
+║$200F        RDLDEF                                                             ║
+║$202A        SPAWNDEF                                                           ║
+║$2041-$20D3  LOGO_DATA (147 B logo bytecode table)                              ║
+║$20D4-$213F  MAIN_TCB (108 B boot-task control block)                           ║
+║$2140-$23AB  static dictionary continues → LAST_WORD (H_SPAWN $23AC)            ║
+║$23B6        DICT_END = image end                                               ║
 ╠════════════════════════════════════════════════════════════════════════════════╣
-║$236E-$7FFF  FREE dictionary growth room — 23,698 B  <-- banner N               ║
+║$23B6-$7FFF  FREE dictionary growth room — 23,626 B  <-- banner N               ║
 ║              (LOAD refuses DP >= $8000)                                        ║
 ║$8000-...    EDTXTBASE: editor text store, [len][chars...] lines, UP            ║
 ║$A000-~$A320 WBSDAT: WORDS_BUILD list (~800 B)                     [test]       ║
@@ -79,19 +81,19 @@ invisible to `API_ERROR` yet obvious in a framebuffer read.
 
 ## Growth directions at a glance
 
-- Dictionary: grows **up** from `DICT_END` ($236e) toward the editor store —
-  23,698 B of room up to `EDTXTBASE` ($8000); `LOAD` refuses DP >= $8000.
+- Dictionary: grows **up** from `DICT_END` ($23b6) toward the editor store —
+  23,626 B of room up to `EDTXTBASE` ($8000); `LOAD` refuses DP >= $8000.
 - Editor text store: starts at `EDTXTBASE` ($8000), grows **up**.
 - `WBSDAT` (WORDS_BUILD scratch list, self-test only): from $A000 up.
 - Data stack: top at `DATASTK` ($BFF0), grows **down**.
 - Forth return stack: base at `RETBASE` ($0200), grows **up** (256 B).
 - 6502 hardware stack: SP starts at $FF, grows **down** through $0100-$01FF.
 
-In interactive mode everything between $236e and $BFF0 is effectively one
+In interactive mode everything between $23b6 and $BFF0 is effectively one
 growable pool: dictionary up, editor store up, data stack down.
 
-_Figures above are for the production build (`-D TESTBOOT=0`): image 7,022 B,
-`DICT_END` $236e, banner free 23,698 B — the 46-test self-test is assembled
+_Figures above are for the production build (`-D TESTBOOT=0`): image 7,094 B,
+`DICT_END` $23b6, banner free 23,626 B — the 47-test self-test is assembled
 OUT of it entirely. The CI build (`-D TESTBOOT=1`) adds the self-test (code,
-helpers, messages, data): 14,217 B, `DICT_END` $3f89, free 16,503 B. Exact
+helpers, messages, data): 15,045 B, `DICT_END` $42c5, free 15,675 B. Exact
 image size and free-room figures shift with any code change._

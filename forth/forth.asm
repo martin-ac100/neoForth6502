@@ -11,14 +11,18 @@
 ; Phase 4: screen editor -- EDIT opens the kernel's multi-line
 ;   editor (API group 13) on a source buffer; on ESC the edited
 ;   lines are interpreted (run) in order.
+; INCLUDE name  reads a whole text file of definitions into the
+;   $C000 buffer and interprets it line by line (CR or LF separated);
+;   nesting-guarded, and a file that ends mid-definition rolls the
+;   dictionary back to its pre-INCLUDE state and reports ?E.
 ;
 ; Build & test (from the forth/ directory):
 ;   ./run.sh     assemble + run in the emulator (window)
-;   ./test.sh    headless CI build: -D TESTBOOT=1, runs the 46-test
+;   ./test.sh    headless CI build: -D TESTBOOT=1, runs the 47-test
 ;                boot self-test (debug port -> stderr)
 ;   ./make_hw.sh real-hardware image (FORTHBOOT.neo)
 ; TESTBOOT selects the boot path: =1 (CI) assembles in and runs the
-; 46-test boot self-test; =0 (production: run.sh, make_hw.sh) assembles
+; 47-test boot self-test; =0 (production: run.sh, make_hw.sh) assembles
 ; the self-test -- code, helpers, messages and data -- OUT entirely and
 ; boots straight to logo + banner + REPL. 64tass has no "is-defined"
 ; test, so TESTBOOT must always be passed with -D (a bare
@@ -30,15 +34,20 @@
 ;   $0000-$004F  zero-page hot variables
 ;   $0050-$0055  editor move pointers (zero page, for (,Y))
 ;   $0060-$009F  NAMBUF word-parse buffer (zero page, 63-char names)
+;   $00A0-$00AF  ZP: INCLUDE/EDIT line walker + saved thread/DP pointers,
+;                fixture-writer and T47 scratch (see the ZP equates below)
 ;   $0100-$01FF 6502 hardware stack only (no Forth variables)
 ;   $0200-$02FF return stack (grows up)
-;   $0300-$030D absolute variables (LAST/DATA/DP/FIND/NUM/TIB)
+;   $0300-$0314 absolute variables (LAST/DP/FIND/NUM/TIB, TESTFAIL + test
+;                stashes, INCLUDE nest guard INCFLAG + buffer region end)
 ;   $0400-$04FF editor line buffer (EDLINEBUF)
 ;   $0500-$05FF terminal input buffer (TIB)
 ;   $0600-$07FF file-I/O + editor scratch (save header, errors, vars)
 ;   $0800-      code, then the dictionary (grows up)
 ;   $8000-      editor text store (grows up; keep clear of dictionary)
 ;   $B000-$BFF0 data stack (grows down)
+;   $C000-$FBFF INCRED: INCLUDE reads the whole text file here (free RAM
+;                above the data stack, below the kernel at $FC00)
 ;
 ; Cell = 16-bit little-endian. TOS mirrored at $00/$01.
 ; Dictionary header: [link:2][len:1][name][cfa:2]
@@ -215,7 +224,8 @@ FCHAN         = $01                         ; channel used by SAVE/LOAD
 ; INCLUDE state: the whole text file is read into $C000-$FBFF --
 ; free RAM above the data stack ($BFF0, grows down) and below the
 ; kernel ($FC00). The line walker needs a 16-bit pointer in ZP (for
-; (ptr),Y reads): $00A0-$00FF is free. INEND/INCFLAG live on page 3,
+; (ptr),Y reads): $00A0-$00AD is taken by the INCLUDE/EDIT/test
+; state below; $00AE-$00FF is free. INEND/INCFLAG live on page 3,
 ; free above $0311 (the T33 stashes end there).
 INCRED  = $C000                       ; INCLUDE buffer: whole text file
 INCCAP = $3C00                       ; buffer capacity ($C000-$FBFF)
@@ -228,6 +238,19 @@ INCSVH  = $00A3                       ; inner EXEC_LINE runs reset IPL/IPH
                                       ; them before its final jmp NEXT
 EDSVL   = $00A4                       ; EDIT: same save pair for W_EDIT
 EDSVH   = $00A5
+INCDPL  = $00A6                       ; DP/LAST at INCLUDE entry: a file
+INCDSH  = $00A7                       ; truncated mid-definition rolls
+INCLPL  = $00A8                       ; back to these at incl_done, so
+INCLSH  = $00A9                       ; no half-built word survives
+WFDATL  = $00AA                       ; fixture-write scratch (STWR macro):
+WFDATH  = $00AB                       ; body pointer and length for
+WFDLENL = $00AC                       ; st_wrfile, shared by T46/T47
+WFDLENH = $00AD
+T47DP1  = $00AE                       ; T47 fixture-2 DP stash: the
+T47DP2  = $00AF                       ; INCLUDE's inner compilation
+                                      ; clobbers SCR1/SCR2, so the
+                                      ; before/after DP comparison
+                                      ; needs bytes it leaves alone
 INCFLAG = $0312                       ; re-entrance guard: 1 while including
 INENDL  = $0313                       ; buffer region end (16-bit address)
 INENDH  = $0314
@@ -350,7 +373,7 @@ entry:
 .endif
         jsr     FORTH_INIT
 .if TESTBOOT
-        ; CI build (-D TESTBOOT=1): run the 46-test boot self-test.
+        ; CI build (-D TESTBOOT=1): run the 47-test boot self-test.
         ; On PASS, st_pp_done wipes the console, draws the logo band
         ; and prints the banner; a FAIL halts at boot_fail.
         lda     #'2'
@@ -911,8 +934,8 @@ pdec_ploop:
 ; BANNER: startup message on the video console, printed by STARTUP_VIDEO
 ; right after the logo and the cursor park:
 ;   NEO6502 FORTH  (65C02 DTC + MULTITASKING)
-;   [46/46 TESTS OK -- ]N BYTES FREE -- TYPE WORDS
-;   (the "46/46 TESTS OK -- " prefix appears only in the CI build,
+;   [47/47 TESTS OK -- ]N BYTES FREE -- TYPE WORDS
+;   (the "47/47 TESTS OK -- " prefix appears only in the CI build,
 ;   -D TESTBOOT=1; the blank line lets the > prompt start neatly)
 ; N = EDTXTBASE - DP: the runtime dictionary's growth room below the
 ; $8000 editor text store (LOAD enforces the same bound).
@@ -929,7 +952,7 @@ bn_c1:
         jsr     WriteCharacter
         ldx     #0
 .if TESTBOOT
-bn_l2:                            ; "46/46 TESTS OK -- " prefix (CI only)
+bn_l2:                            ; "47/47 TESTS OK -- " prefix (CI only)
         lda     BNR2_MSG,X
         beq     bn_num
         jsr     WriteCharacter
@@ -967,7 +990,7 @@ BNR1_MSG:
         .byte 0
 .if TESTBOOT
 BNR2_MSG:
-        .text "46/46 TESTS OK -- "
+        .text "47/47 TESTS OK -- "
         .byte 0
 .endif
 BNR3_MSG:
@@ -3112,7 +3135,10 @@ load_bail:
 ; interpreted. INCLUDE cannot nest -- the line walker and the TIB
 ; do not stack -- so a nested INCLUDE is refused. Any failure
 ; (open, size, read, nest) reports "?F" on the console; a failed
-; file leaves the dictionary as it was. EXEC_LINE shares the TIB,
+; file leaves the dictionary as it was. A file that ends inside a
+; colon definition rolls that definition back out (DP/LAST restored,
+; STATE cleared) and reports "?E", so compile mode can never leak
+; into the REPL. EXEC_LINE shares the TIB,
 ; so words left after INCLUDE on the same line are dropped (the
 ; buffer holds the file's last line when INCLUDE returns). The
 ; caller's thread pointer is saved around the inner runs and
@@ -3120,20 +3146,32 @@ load_bail:
 ; console line and inside a colon definition.
 ;***************************************************************
 W_INCLUDE:
+        lda     INCFLAG
+        bne     inc_t3                   ; nested INCLUDE: refuse without
+                                          ; touching the save slots -- the
+                                          ; outer include owns INCSVL/
+                                          ; INCDPL... and is mid-scan
         lda     IPL                       ; save the caller's thread
         sta     INCSVL                    ; pointer: the inner EXEC_LINE
         lda     IPH                       ; runs reset IPL/IPH to the
         sta     INCSVH                    ; trampoline (see INCSVL)
+        lda     DPL                       ; save DP/LAST: a file
+        sta     INCDPL                    ; truncated mid-definition
+        lda     DPH                       ; rolls back to these at
+        sta     INCDSH                    ; incl_done (see incl_trunc)
+        lda     LASTL
+        sta     INCLPL
+        lda     LASTH
+        sta     INCLSH
         jsr     WORD                      ; filename -> NAMBUF
         lda     NAMBUF
         bne     incl_go
         jmp     NEXT                      ; no name: nothing to do
+inc_t3: jsr     WORD                      ; nested: eat the filename so
+        jmp     incl_refuse              ; the refusal leaves nothing
 inc_t1: jmp     incl_fail                ; trampolines: the far error
 inc_t2: jmp     incl_nofile              ; targets are out of bne range
-inc_t3: jmp     incl_refuse              ; from the checks below
 incl_go:
-        lda     INCFLAG
-        bne     inc_t3                   ; nested: refuse, keep the guard
         lda     #1
         sta     INCFLAG
         lda     #0                        ; mode 0: read-only
@@ -3274,6 +3312,8 @@ incl_flush:
 incl_done:
         jsr     F_CLOSE
         stz     INCFLAG
+        lda     STATE
+        bne     incl_trunc                ; file ended mid-definition
         lda     INCSVL                    ; restore the caller's thread
         sta     IPL                       ; pointer: the last inner
         lda     INCSVH                    ; EXEC_LINE left IPL past the
@@ -3282,6 +3322,12 @@ incl_done:
 incl_fail:
         jsr     F_CLOSE                   ; channel was open: close it
 incl_nofile:
+        ; open failed: the kernel creates no handle on a failed
+        ; open (FISOpenFileHandle assigns the handle only after a
+        ; successful fopen), so there is nothing to close here --
+        ; same convention as W_SAVE's save_bail. incl_refuse
+        ; likewise must not close: the outer include's channel is
+        ; still live while it runs.
         lda     #'?'
         jsr     WriteCharacter            ; console: ?F marker
         lda     #'F'
@@ -3295,6 +3341,32 @@ incl_refuse:
         jsr     WriteCharacter
         jmp     NEXT                      ; keep INCFLAG: the outer
                                           ; include is still running
+incl_trunc:
+        ; EOF with STATE <> 0: the file ended inside a colon
+        ; definition. Roll the half-built word out of the
+        ; dictionary (DP/LAST back to the entry values), clear
+        ; STATE so compile mode cannot leak into the REPL, and
+        ; report ?E -- the same "partial input never survives"
+        ; rule as the over-long-line skip above.
+        lda     INCDPL
+        sta     DPL
+        lda     INCDSH
+        sta     DPH
+        lda     INCLPL
+        sta     LASTL
+        lda     INCLSH
+        sta     LASTH
+        stz     STATE
+        ldy     #0
+        lda     #'?'
+        jsr     WriteCharacter            ; console: ?E marker
+        lda     #'E'
+        jsr     DEBUG_EMIT
+        lda     INCSVL                    ; restore the caller's thread
+        sta     IPL                       ; pointer, as in incl_done
+        lda     INCSVH
+        sta     IPH
+        jmp     NEXT
 
 ;***************************************************************
 ; Screen editor (API group 13) -- the word EDIT.
@@ -4406,6 +4478,27 @@ STLINE .macro str
         sta     SCRPTH
         jsr     ST_SET
         jsr     EXEC_LINE
+.endm
+
+; STWR: set up st_wrfile and write a fixture file -- \name is the
+; NUL-terminated file name (lower case; COPYNAM upper-cases it),
+; \text the body and \len its 16-bit length. st_wrfile leaves
+; 0 = ok / 1 = fail in A and the matching Z flag, so the caller's
+; bne/FAILJMP can test it directly.
+STWR .macro name, text, len
+        lda     #<\name
+        sta     SCRPTL
+        lda     #>\name
+        sta     SCRPTH
+        lda     #<\text
+        sta     WFDATL
+        lda     #>\text
+        sta     WFDATH
+        lda     #<\len
+        sta     WFDLENL
+        lda     #>\len
+        sta     WFDLENH
+        jsr     st_wrfile
 .endm
 
 ; FAILJMP: use directly after a cmp whose Z flag decides the check:
@@ -5655,13 +5748,22 @@ st_t35done:
         ; splice still removes a task that is not the head. ---
         lda     #36
         sta     CURTEST
-        ; a) fake TCB on page $3F (free RAM: above the image and the
-        ; runtime dictionary's extent at this point; the editor store
-        ; now starts at $8000), NEXT = 0; CUR = fake with MAIN's low byte
+        ; a) fake TCB on a free page, NEXT = 0; CUR = fake with MAIN's
+        ; low byte (so ht_unlink's 16-bit head check is exercised: a
+        ; low-byte-only compare would mistake the fake for the head).
+        ; The page is DPH+$10, not a fixed $3F: MAIN_TCB is reserved
+        ; below DICT_END, so it always sits below DP, and the runtime
+        ; dictionary only grows up from DICT_END. A page $1000 above
+        ; the dictionary's current top is therefore free RAM (the
+        ; editor store starts at $8000, far above) and can never
+        ; alias MAIN_TCB -- whatever address the image grows to. (The
+        ; old fixed $3F broke once the self-test image grew past it.)
         lda     #<MAIN_TCB
         sta     SCR1                    ; lo byte: shared with the fake
-        lda     #$3F
-        sta     SCR2                    ; fake page
+        lda     DPH
+        clc
+        adc     #$10
+        sta     SCR2                    ; fake page: above the dictionary
         clc
         lda     SCR1
         adc     #TCB_NEXT
@@ -6265,7 +6367,7 @@ st_t45done:
         ; fails, ?E prints and the sentinel stays on TOS. ---
         lda     #46
         sta     CURTEST
-        jsr     st_t46_wr                  ; write the fixture file
+        STWR    TS_incn, TS_inctext, TS_inctlen ; write the fixture file
         bne     st_t46nf
         lda     #77
         jsr     st_pushv                  ; sentinel: stays on TOS on fail
@@ -6292,6 +6394,76 @@ st_t45done:
 st_t46nf:
         jsr     st_fail
 st_t46done:
+
+        ; --- T47: INCLUDE edge cases. Fixture 1 (FORTH47) exercises
+        ; CRLF (the LF half leaves an empty line that must be
+        ; skipped), a nested INCLUDE (refused with ?F while the outer
+        ; scan continues) and an over-long line (260 chars: reported
+        ; ?E, skipped without running, STATE stays clean). Fixture 2
+        ; (FORTH47B) ends mid-definition: the half-built word must be
+        ; rolled back (DP/LAST unchanged, STATE cleared) and its name
+        ; must not resolve any more. ---
+        lda     #47
+        sta     CURTEST
+        STWR    TS_47n, TS_47text, TS_47len
+        FAILJMP st_t47nf
+        lda     #77
+        jsr     st_pushv                  ; sentinel: stays on TOS on fail
+        STLINE  TS_47incl                 ; INCLUDE FORTH47: defines
+        lda     TOSL                      ; INC47A/B and must leave the
+        cmp     #77                       ; sentinel untouched
+        FAILJMP st_t47nf
+        STLINE  TS_47run1                 ; INC47A -> 7
+        lda     TOSL
+        cmp     #7
+        FAILJMP st_t47nf
+        lda     TOSH
+        FAILJMP st_t47nf
+        XCALL   W_DROP
+        STLINE  TS_47run2                 ; INC47B -> 8: the nested and
+        lda     TOSL                      ; over-long lines did not
+        cmp     #8                        ; disturb the scan
+        FAILJMP st_t47nf
+        lda     TOSH
+        FAILJMP st_t47nf
+        XCALL   W_DROP
+        lda     TOSL
+        cmp     #77                       ; sentinel must have survived
+        FAILJMP st_t47nf
+        XCALL   W_DROP
+        ; fixture 2: truncated definition
+        STWR    TS_47bn, TS_47btext, TS_47blen
+        FAILJMP st_t47nf
+        XCALL   W_HERE                    ; DP before the include
+        lda     TOSL
+        sta     T47DP1                    ; (SCR1/SCR2 would be clobbered
+        lda     TOSH                      ; by the file's compilation)
+        sta     T47DP2
+        XCALL   W_DROP
+        STLINE  TS_47inclb                ; INCLUDE FORTH47B
+        lda     STATE                     ; compile mode must not leak
+        FAILJMP st_t47nf
+        XCALL   W_HERE                    ; DP after: rolled back
+        lda     TOSL
+        cmp     T47DP1
+        FAILJMP st_t47nf
+        lda     TOSH
+        cmp     T47DP2
+        FAILJMP st_t47nf
+        XCALL   W_DROP
+        lda     #77
+        jsr     st_pushv                  ; sentinel: INC47D was rolled
+        STLINE  TS_47run4                 ; back out with the whole
+        lda     TOSL                      ; file, so it must not
+        cmp     #77                       ; resolve -- the sentinel
+        FAILJMP st_t47nf                  ; stays on TOS
+        lda     TOSH
+        FAILJMP st_t47nf
+        XCALL   W_DROP
+        bra     st_t47done
+st_t47nf:
+        jsr     st_fail
+st_t47done:
 
         ; --- report ---
         lda     TESTFAIL
@@ -6629,40 +6801,34 @@ st_t19_bad:
         lda     #1
         rts
 
-; st_t46_wr: write the T46 fixture -- TS_inctlen bytes of TS_inctext
-; to the file FORTHINC (create/truncate). Returns 0 = ok, 1 = fail.
-st_t46_wr:
-        lda     #<TS_incn
-        sta     SCRPTL
-        lda     #>TS_incn
-        sta     SCRPTH
-        jsr     COPYNAM                   ; NAMBUF <- "FORTHINC"
+; st_wrfile: write a fixture file (create/truncate) -- name from
+; (SCRPTL/H) via COPYNAM, body/length from WFDATL/WFDLEN (see STWR).
+; Returns 0 = ok, 1 = fail in A.
+st_wrfile:
+        jsr     COPYNAM                   ; NAMBUF <- name at SCRPTL/H
         lda     #3                        ; create / truncate
         sta     FMODE
         jsr     F_OPEN
         lda     FERR
-        bne     st_t46wf
+        bne     st_wf_fail
         lda     #FCHAN
         sta     API_PARAMS+0
-        lda     #<TS_inctext
+        lda     WFDATL
         sta     API_PARAMS+1
-        lda     #>TS_inctext
+        lda     WFDATH
         sta     API_PARAMS+2
-        lda     #<TS_inctlen
+        lda     WFDLENL
         sta     API_PARAMS+3
-        lda     #>TS_inctlen
+        lda     WFDLENH
         sta     API_PARAMS+4
         lda     #FN_FILE_WRITE
         jsr     FIO_TRIGGER
         lda     API_ERROR
-        bne     st_t46wc
+        bne     st_wf_fail
         jsr     F_CLOSE
         lda     #0
         rts
-st_t46wf:
-        lda     #1
-        rts
-st_t46wc:
+st_wf_fail:
         jsr     F_CLOSE
         lda     #1
         rts
@@ -6894,6 +7060,44 @@ TS_inctext:
             .text ": INCTEST2 INCTEST 8 + ;"
             .byte $0A
 TS_inctlen = *-TS_inctext
+
+; T47: INCLUDE edge-case fixtures. FORTH47: CRLF-terminated line (the
+; LF half leaves an empty line), a nested INCLUDE (refused while the
+; outer scan continues), a 260-char over-long line (?E, skipped), and
+; an LF-terminated line. FORTH47B: one line that opens a definition
+; the file never closes -- incl_trunc rolls the WHOLE file back (DP/LAST
+; to the entry values), so nothing from it survives and STATE is clear.
+TS_47n:
+            .text "forth47"
+            .byte 0
+TS_47incl:  .text "INCLUDE FORTH47"
+            .byte 0
+TS_47run1:  .text "INC47A"
+            .byte 0
+TS_47run2:  .text "INC47B"
+            .byte 0
+TS_47text:
+            .text ": INC47A 7 ;"
+            .byte $0D, $0A                ; CRLF: LF leaves an empty line
+            .text "INCLUDE FORTH47"
+            .byte $0D                     ; nested: refused, outer goes on
+            .fill   260, $58              ; over-long line: ?E, skipped
+            .byte $0A
+            .text ": INC47B INC47A 1 + ;"
+            .byte $0A
+TS_47len = *-TS_47text
+
+TS_47bn:
+            .text "forth47b"
+            .byte 0
+TS_47inclb: .text "INCLUDE FORTH47B"
+            .byte 0
+TS_47run4:  .text "INC47D"
+            .byte 0
+TS_47btext:
+            .text ": INC47D 1 2 +"        ; no ";" -- file ends mid-definition
+            .byte $0A
+TS_47blen = *-TS_47btext
 
 ; editor self-test (T12) line contents, copied into EDLINEBUF
 TS_edAB:    .text "AB"

@@ -14,7 +14,7 @@ editor text store), and the REPL prompt.*
 
 Everything lives in a single source file — `forth/forth.asm` (~6,400 lines):
 dictionary, compiler, interpreter, screen-editor integration, file I/O,
-graphics/sprite/sound primitives, cooperative multitasking, and a 46-test
+graphics/sprite/sound primitives, cooperative multitasking, and a 47-test
 headless boot self-test (CI build only — see *Self-test*).
 
 ## Repository layout
@@ -39,7 +39,7 @@ cd forth
 ./make_hw.sh  # real hardware: wrap the image for the Neo6502/Neo6502PC
 ```
 
-`test.sh` assembles with `-D TESTBOOT=1` (the 46-test boot self-test is
+`test.sh` assembles with `-D TESTBOOT=1` (the 47-test boot self-test is
 compiled in and run) and symbols (`--labels forth.lbl --vice-labels
 --map forth.map`), boots the image cold at `$0800` with dummy SDL drivers and
 a fresh temporary storage directory, and requires exit code 124 (the machine
@@ -123,11 +123,11 @@ followed by a blank line, so the `> ` prompt starts neatly underneath
 (N is the dictionary's growth room below the `$8000` editor text store —
 24,071 bytes at boot). The production build (`run.sh`/`make_hw.sh`,
 `-D TESTBOOT=0`) goes straight from init to this: no self-test at boot.
-The 46-test self-test runs only in the CI build (`test.sh`,
+The 47-test self-test runs only in the CI build (`test.sh`,
 `-D TESTBOOT=1`); there its report (including the `PASS` banner) goes only
 to the kernel debug port — the serial line on hardware, stderr in the
 emulator — never to the video console, and the banner's second line gains
-a `46/46 TESTS OK -- ` prefix. In the test build, if the self-test fails,
+a `47/47 TESTS OK -- ` prefix. In the test build, if the self-test fails,
 the console shows `FORTH SELF-TEST: FAIL` instead of the logo and the
 machine halts, so a missing logo is itself the failure signal. (The
 emulator also prints its own file/editor traces — `FIS*`/`ED:` lines — to
@@ -143,7 +143,7 @@ entry ($0800):  sei / cld / SP = $FF
            →  TESTBOOT?      CI build (-D TESTBOOT=1) only — the
            │                 production build (-D TESTBOOT=0) skips
            │                 straight to the video startup:
-           │                 SELF_TEST — 46 tests, results on the
+           │                 SELF_TEST — 47 tests, results on the
            │                 debug port; on PASS DP/LAST and
            │                 FIRST_TASK/CUR_TASK are reset to boot
            │                 state so the REPL starts clean; on FAIL:
@@ -154,7 +154,7 @@ entry ($0800):  sei / cld / SP = $FF
                        bytecode table), then the banner:
                        "NEO6502 FORTH ..." / "N BYTES FREE -- TYPE
                        WORDS" (N = $8000 - HERE; the TESTBOOT build
-                       prefixes "46/46 TESTS OK -- ")
+                       prefixes "47/47 TESTS OK -- ")
                        → main_loop (PROMPT / READ_LINE / EXEC_LINE)
 ```
 
@@ -337,7 +337,7 @@ self-test covers the handshake and the store operations directly.
 
 ## Self-test
 
-The 46 tests run at boot **only in the CI build** (`test.sh`,
+The 47 tests run at boot **only in the CI build** (`test.sh`,
 `-D TESTBOOT=1`); the production build (`run.sh`/`make_hw.sh`,
 `-D TESTBOOT=0`) skips them and boots straight to the REPL. In the test
 build they run headlessly and report on the debug port
@@ -367,7 +367,14 @@ logo interpreter survives a real dispatch sequence. T46 round-trips
 `INCLUDE`: it writes a two-line fixture (one CR-terminated, one
 LF-terminated), includes it, and runs both defined words — the sentinel
 77 under TOS is the negative control, so a broken include shows up as a
-failed compare rather than a silent pass.
+failed compare rather than a silent pass. T47 then stresses `INCLUDE`'s
+edge paths: a CRLF-terminated line (the bare LF must skip as an empty
+line), a *nested* `INCLUDE` (refused with `?F` while the outer scan
+continues — the nested call must not clobber the outer include's saved
+thread/DP pointers), and a 260-char over-long line (`?E`, skipped
+without running). A second fixture that ends mid-definition proves a
+truncated file rolls the whole dictionary back (`HERE` unchanged,
+`STATE` cleared, the half-built word no longer resolves).
 
 Hard-won lessons are encoded in the test suite itself:
 
