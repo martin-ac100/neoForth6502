@@ -12,9 +12,9 @@ Neo6502 kernel exclusively through its documented API ports (`$FF00`–`$FF04`).
 logo, startup banner (`N BYTES FREE` = the dictionary's growth room below the
 editor text store), and the REPL prompt.*
 
-Everything lives in a single source file — `forth/forth.asm` (~6,400 lines):
+Everything lives in a single source file — `forth/forth.asm` (~7,700 lines):
 dictionary, compiler, interpreter, screen-editor integration, file I/O,
-graphics/sprite/sound primitives, cooperative multitasking, and a 49-test
+graphics/sprite/sound primitives, cooperative multitasking, and a 50-test
 headless boot self-test (CI build only — see *Self-test*).
 
 ## Repository layout
@@ -39,7 +39,7 @@ cd forth
 ./make_hw.sh  # real hardware: wrap the image for the Neo6502/Neo6502PC
 ```
 
-`test.sh` assembles with `-D TESTBOOT=1` (the 49-test boot self-test is
+`test.sh` assembles with `-D TESTBOOT=1` (the 50-test boot self-test is
 compiled in and run) and symbols (`--labels forth.lbl --vice-labels
 --map forth.map`), boots the image cold at `$0800` with dummy SDL drivers and
 a fresh temporary storage directory, and requires exit code 124 (the machine
@@ -121,13 +121,13 @@ stripes), and below it the banner:
 
 followed by a blank line, so the `> ` prompt starts neatly underneath
 (N is the dictionary's growth room below the `$8000` editor text store —
-24,071 bytes at boot). The production build (`run.sh`/`make_hw.sh`,
+23,583 bytes at boot). The production build (`run.sh`/`make_hw.sh`,
 `-D TESTBOOT=0`) goes straight from init to this: no self-test at boot.
-The 49-test self-test runs only in the CI build (`test.sh`,
+The 50-test self-test runs only in the CI build (`test.sh`,
 `-D TESTBOOT=1`); there its report (including the `PASS` banner) goes only
 to the kernel debug port — the serial line on hardware, stderr in the
 emulator — never to the video console, and the banner's second line gains
-a `49/49 TESTS OK -- ` prefix. In the test build, if the self-test fails,
+a `50/50 TESTS OK -- ` prefix. In the test build, if the self-test fails,
 the console shows `FORTH SELF-TEST: FAIL` instead of the logo and the
 machine halts, so a missing logo is itself the failure signal. (The
 emulator also prints its own file/editor traces — `FIS*`/`ED:` lines — to
@@ -143,7 +143,7 @@ entry ($0800):  sei / cld / SP = $FF
            →  TESTBOOT?      CI build (-D TESTBOOT=1) only — the
            │                 production build (-D TESTBOOT=0) skips
            │                 straight to the video startup:
-           │                 SELF_TEST — 49 tests, results on the
+           │                 SELF_TEST — 50 tests, results on the
            │                 debug port; on PASS DP/LAST and
            │                 FIRST_TASK/CUR_TASK are reset to boot
            │                 state so the REPL starts clean; on FAIL:
@@ -154,7 +154,7 @@ entry ($0800):  sei / cld / SP = $FF
                        bytecode table), then the banner:
                        "NEO6502 FORTH ..." / "N BYTES FREE -- TYPE
                        WORDS" (N = $8000 - HERE; the TESTBOOT build
-                       prefixes "49/49 TESTS OK -- ")
+                       prefixes "50/50 TESTS OK -- ")
                        → main_loop (PROMPT / READ_LINE / EXEC_LINE)
 ```
 
@@ -223,7 +223,7 @@ code-field address (CFA) points at its body, and bodies are threaded code.
 | `$0500`–`$05FF` | text input buffer (TIB) |
 | `$0600`–`$06FF` | file-I/O + editor scratch (save header `HDRBUF`, editor state); `$0640`– free (the old `WRDBUF` is gone — `WORDS` streams, and the test list is built at `$A000` through a 16-bit pointer) |
 | `$0800`– | code, then the static dictionary; `DICT_END` just past the last header |
-| `$0800`+DP↑ | runtime dictionary (`HERE`/`ALLOT`, `VARIABLE`, colon bodies, task TCBs) — grows up to `$8000` (24,071 B of room) |
+| `$0800`+DP↑ | runtime dictionary (`HERE`/`ALLOT`, `VARIABLE`, colon bodies, task TCBs) — grows up to `$8000` (23,583 B of room) |
 | `$8000`– | editor text store (grows up; keep clear of the dictionary) |
 | `$A000` | `WBSDAT` — WORDS_BUILD self-test list (~800 B, test build only) |
 | `$BFF0`↓ | data stack (`DATASTK`, grows down) |
@@ -275,7 +275,7 @@ reentrancy concerns.
   the head and clobbers `FIRST_TASK`).
 - **Semaphores**: `TCB_SEM = 0` means "always ready"; otherwise the task
   runs only when `*sem != 0`. The flag is never consumed automatically —
-  it is a binary the user signals (`SEM 1 !`).
+  it is a binary the user signals (`1 SEM !`).
 - **Boot task**: `MAIN_TCB` (priority 10) is reserved as static `.fill`
   bytes below `DICT_END` — outside the region the runtime dictionary grows
   up through — and interprets on the global `DATASTK`/`RETBASE` stacks; its
@@ -293,9 +293,10 @@ reentrancy concerns.
   `jmp NEXT` at the next xt in the thread stream, never via `rts` back into
   native code). `KEY` is the same shape for single keys.
 - **Spawning ergonomics**: `SPAWN ( xt prio -- task_addr )` bundles
-  `CREATE_TASK` + `PRIO!` + `ADD_TASK` into one step; `PRIO! ( task_addr
-  prio -- )` and `SEM! ( task_addr sem -- )` poke TCB fields directly —
-  both address-first (the reverse of ANS `!`) and consuming two cells.
+  `CREATE_TASK` + `PRIO!` + `ADD_TASK` into one step; `PRIO! ( prio
+  task_addr -- )` and `SEM! ( sem_addr task_addr -- )` poke TCB fields
+  directly — both ANS-ordered (value deeper, address on top, same as `!`)
+  and consuming two cells.
 
 ### Screen editor (kernel API group 13)
 
@@ -344,7 +345,7 @@ the handshake, the store operations and `ED_RUN` (T48) directly.
 
 ## Self-test
 
-The 49 tests run at boot **only in the CI build** (`test.sh`,
+The 50 tests run at boot **only in the CI build** (`test.sh`,
 `-D TESTBOOT=1`); the production build (`run.sh`/`make_hw.sh`,
 `-D TESTBOOT=0`) skips them and boots straight to the REPL. In the test
 build they run headlessly and report on the debug port
@@ -386,10 +387,15 @@ truncated file rolls the whole dictionary back (`HERE` unchanged,
 definition plus a blank line): it must clear `STATE` on entry, skip the
 blank, and leave the compiled word resolvable and runnable (`1 2 +` →
 3) — the "SHIFT+ENTER runs the buffer" path minus the live keys. T49 pins
-the ANS store words: `99 addr !` stores 99 and `171 addr C!` stores one
-byte, each consuming exactly two cells — checked natively (stack-balance
-sentinels) and through the threaded `WORD`/`FIND`/`EXEC` path (`42 T49V !`
-→ `T49V @` → 42; `171 T49V C!` → `T49V C@` → 171).
+the ANS store words: `$1234 addr !` stores both bytes little-endian
+(`addr` = $34, `addr+1` = $12) and `$56AB addr C!` stores one byte while
+the neighbouring high byte must survive, each consuming exactly two cells —
+checked natively (stack-balance sentinels, plus a boot-zeroed fake TCB for
+`PRIO!`/`SEM!` in the same ANS shape) and through the threaded
+`WORD`/`FIND`/`EXEC` path (`42 T49V !` → `T49V @` → 42; `171 T49V C!` →
+`T49V C@` → 171). T50 pins `U<`: `3 5 U<` → 1, `5 3 U<` → 0, `5 5 U<` → 0
+and `1 256 U<` → 1 — the unsigned compare once had its operands swapped, so
+`3 5 U<` returned 0.
 
 Hard-won lessons are encoded in the test suite itself:
 
@@ -400,9 +406,10 @@ Hard-won lessons are encoded in the test suite itself:
   T39's first draft computed `WBCNT-2` but forgot `sta SCR2` for the high
   byte, so the tail check read through a stale pointer (found with
   per-check-site fail markers + `memory.dump`, not by eye).
-- A word taking `( addr val -- )` must consume **both** cells (two `POP`s)
-  — T43's first `PRIO!`/`SEM!` popped once, left the task address
-  on the stack, and desynced `SPAWN` (the sentinel check caught it).
+- Store-shaped words must consume **both** cells (two `POP`s), whatever
+  their operand order — T43's first `PRIO!`/`SEM!` popped once, left the
+  task address on the stack, and desynced `SPAWN` (the sentinel check
+  caught it).
 - `PUSH` takes its value from **`SV`, not A** — T44's `W_RLCHAR` first set
   A and pushed the stale `SV` (the typed char) as the "flag", which ended
   the cooperative line reader on the first keystroke (T44 catches it).
@@ -441,8 +448,9 @@ Hard-won lessons are encoded in the test suite itself:
 
 ## Known limitations / ANS differences
 
-- `!` and `C!` are ANS-standard (`( x addr -- )`, `( c addr -- )`); the
-  project-specific `PRIO!`/`SEM!` keep the address-first `( addr val -- )`.
+- `!`, `C!`, `PRIO!` and `SEM!` are all ANS-ordered: the stored value sits
+  deeper and the target address on top (`( x addr -- )`, `( c addr -- )`,
+  `( prio task_addr -- )`, `( sem_addr task_addr -- )`).
 - 16-bit cells only; no double-number arithmetic.
 - `DO…LOOP` has no `+LOOP`, `LEAVE`; no quoted literals (`'` returns an xt
   but there is no `[']`/`POSTPONE`).

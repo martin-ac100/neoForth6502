@@ -24,14 +24,14 @@ drawn across the top (`DRAW_LOGO`, a table-driven renderer over the static
     N BYTES FREE -- TYPE WORDS
 
 (N = `$8000 - HERE`, the dictionary's growth room below the editor text
-store — 23,581 bytes at boot), followed by a blank line so the `> ` prompt
+store — 23,583 bytes at boot), followed by a blank line so the `> ` prompt
 starts neatly underneath, and it drops into the interactive loop.
 
-The 49-test boot self-test is CI-only: `test.sh` assembles with
+The 50-test boot self-test is CI-only: `test.sh` assembles with
 `-D TESTBOOT=1` and runs it at boot (reported on the debug port, i.e. the
 emulator's stderr — `FORTH SELF-TEST: PASS`); on PASS the dictionary
 (`DP`/`LAST`) and the scheduler (`FIRST_TASK`/`CUR_TASK`) are reset to boot
-state, and the banner's second line gains a `49/49 TESTS OK -- ` prefix.
+state, and the banner's second line gains a `50/50 TESTS OK -- ` prefix.
 On FAIL the console shows `FORTH SELF-TEST: FAIL` instead and the machine
 halts (the debug-port report is the only place the failing test numbers
 appear). The production build omits the self-test entirely — the test code
@@ -96,10 +96,10 @@ is still in the source, just not run.
   background tasks keep running while you wait for a key.
 - `SPAWN ( xt prio -- task_addr )` is the ergonomic one-shot spawner: it
   `CREATE_TASK`s the xt, stores `prio` into the TCB (`PRIO!`), `ADD_TASK`s it,
-  and returns the task address. `PRIO! ( task_addr prio -- )` and
-  `SEM! ( task_addr sem_addr -- )` poke a task's priority / semaphore address
-  directly (both address-first — the reverse of ANS `!` — and consuming both
-  cells).
+  and returns the task address. `PRIO! ( prio task_addr -- )` and
+  `SEM! ( sem_addr task_addr -- )` poke a task's priority / semaphore address
+  directly (both ANS-ordered — value deeper, address on top, same as `!` —
+  and consuming both cells).
 
 ### Graphics, sprites and sound (kernel API groups 5 / 6 / 8)
 
@@ -205,7 +205,7 @@ reentrancy concerns.
   **removes it from the list** and yields — finished tasks run exactly once.
 - Semaphore convention: `TCB_SEM = 0` means "always ready"; otherwise the
   task runs only when `*sem != 0`. The semaphore is never consumed
-  automatically (a binary flag the test signals with `SEM 1 !`).
+  automatically (a binary flag the test signals with `1 SEM !`).
 - The boot task (`MAIN_TCB`, reserved as static bytes below `DICT_END`)
   interprets on the global `DATASTK`/`RETBASE` stacks; its context is saved
   into its TCB only across a yield, so native code (self-test, editor) is
@@ -223,22 +223,22 @@ reentrancy concerns.
 Example:
 
 ```
-: TICK  FLAG 1 ! PAUSE ;        \ set a flag, yield
-FLAG 0 ! ' TICK CREATE_TASK  ADD_TASK   \ schedule it
+: TICK  1 FLAG ! PAUSE ;        \ set a flag, yield
+0 FLAG ! ' TICK CREATE_TASK  ADD_TASK   \ schedule it
 PAUSE                                  \ let it run
 ```
 
 …or the one-step form:
 
 ```
-FLAG 0 ! ' TICK 5 SPAWN DROP   \ create, set priority 5, add, run
+0 FLAG ! ' TICK 5 SPAWN DROP   \ create, set priority 5, add, run
 ```
 
 ## Memory map
 
 | Region | Use |
 |---|---|
-| `$0800`– | code, then the dictionary (grows up from `DICT_END`, just past the last static header — 23,581 B of room up to `$8000`) |
+| `$0800`– | code, then the dictionary (grows up from `DICT_END`, just past the last static header — 23,583 B of room up to `$8000`) |
 | `$0400` | editor line scratch (`EDLINEBUF`) |
 | `$0500` | text input buffer (`TIB`) |
 | `$0200` | Forth return stack (grows up) |
@@ -320,7 +320,7 @@ threaded code — no interpreted dispatch loop, no tagged triples:
   region the runtime dictionary grows up through. It is *not* at the spec's
   `$0700`: historically `WORDS`' `WRDBUF` at `$0640` grew into that region
   (that buffer is gone — `WORDS` streams now — but `MAIN_TCB` stays put).
-- `test.sh` assembles with `-D TESTBOOT=1` (the 49-test boot self-test),
+- `test.sh` assembles with `-D TESTBOOT=1` (the 50-test boot self-test),
   runs with `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy` and a
   timeout; exit 124 (still running at timeout) + the PASS banner means success.
   `run.sh`/`make_hw.sh` build with `-D TESTBOOT=0` and skip the self-test.

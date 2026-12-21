@@ -18,11 +18,11 @@
 ;
 ; Build & test (from the forth/ directory):
 ;   ./run.sh     assemble + run in the emulator (window)
-;   ./test.sh    headless CI build: -D TESTBOOT=1, runs the 49-test
+;   ./test.sh    headless CI build: -D TESTBOOT=1, runs the 50-test
 ;                boot self-test (debug port -> stderr)
 ;   ./make_hw.sh real-hardware image (FORTHBOOT.neo)
 ; TESTBOOT selects the boot path: =1 (CI) assembles in and runs the
-; 49-test boot self-test; =0 (production: run.sh, make_hw.sh) assembles
+; 50-test boot self-test; =0 (production: run.sh, make_hw.sh) assembles
 ; the self-test -- code, helpers, messages and data -- OUT entirely and
 ; boots straight to logo + banner + REPL. 64tass has no "is-defined"
 ; test, so TESTBOOT must always be passed with -D (a bare
@@ -112,6 +112,14 @@ WBCNTL  = $014                         ; WORDS_BUILD: 16-bit length of the
 WBCNTH  = $015                         ; built " NAME1 NAME2 ..." list
 T43A    = $016                         ; T43: &BG_CNT stash ($16-$1F free)
 T43B    = $018                         ; T43: safety-cap counter ($18/$19)
+T49BPL  = $0B0                         ; T49: DSP baseline stash for the
+T49BPH  = $0B1                         ; native PRIO!/SEM! checks. $B0/$B1
+                                       ; are free; SCR1/SCR2 cannot hold the
+                                       ; baseline because W_PRIO_SET/
+                                       ; W_SEM_SET use them as pointer
+                                       ; scratch (the '!'/'C!' checks keep
+                                       ; their baseline in SCR1/SCR2 --
+                                       ; W_STORE/W_CSTORE don't touch them).
 TIBPTR  = $30                         ; TIB address (usually $0500)
 INOFF   = $31                         ; parse offset within TIB
 CNT     = $32                         ; loop counter
@@ -383,7 +391,7 @@ entry:
 .endif
         jsr     FORTH_INIT
 .if TESTBOOT
-        ; CI build (-D TESTBOOT=1): run the 49-test boot self-test.
+        ; CI build (-D TESTBOOT=1): run the 50-test boot self-test.
         ; On PASS, st_pp_done wipes the console, draws the logo band
         ; and prints the banner; a FAIL halts at boot_fail.
         lda     #'2'
@@ -657,11 +665,11 @@ eq_no:  lda     #0
 ; < ( a b -- flag )  unsigned, a < b
 W_ULESS:
         jsr     POP                 ; SV = b, TOS = a
-        lda     SVH
-        cmp     TOSH
+        lda     TOSH
+        cmp     SVH
         bne     ul_high
-        lda     SVL
-        cmp     TOSL
+        lda     TOSL
+        cmp     SVL
         bcs     ul_no               ; a >= b
 ul_yes: lda     #1
         sta     TOSL
@@ -669,7 +677,7 @@ ul_yes: lda     #1
         sta     TOSH
         jmp     NEXT
 ul_high:
-        bcc     ul_yes              ; SVH < TOSH -> a < b
+        bcc     ul_yes              ; TOSH < SVH -> a < b
 ul_no:  lda     #0
         sta     TOSL
         sta     TOSH
@@ -944,8 +952,8 @@ pdec_ploop:
 ; BANNER: startup message on the video console, printed by STARTUP_VIDEO
 ; right after the logo and the cursor park:
 ;   NEO6502 FORTH  (65C02 DTC + MULTITASKING)
-;   [49/49 TESTS OK -- ]N BYTES FREE -- TYPE WORDS
-;   (the "49/49 TESTS OK -- " prefix appears only in the CI build,
+;   [50/50 TESTS OK -- ]N BYTES FREE -- TYPE WORDS
+;   (the "50/50 TESTS OK -- " prefix appears only in the CI build,
 ;   -D TESTBOOT=1; the blank line lets the > prompt start neatly)
 ; N = EDTXTBASE - DP: the runtime dictionary's growth room below the
 ; $8000 editor text store (LOAD enforces the same bound).
@@ -962,7 +970,7 @@ bn_c1:
         jsr     WriteCharacter
         ldx     #0
 .if TESTBOOT
-bn_l2:                            ; "49/49 TESTS OK -- " prefix (CI only)
+bn_l2:                            ; "50/50 TESTS OK -- " prefix (CI only)
         lda     BNR2_MSG,X
         beq     bn_num
         jsr     WriteCharacter
@@ -1000,7 +1008,7 @@ BNR1_MSG:
         .byte 0
 .if TESTBOOT
 BNR2_MSG:
-        .text "49/49 TESTS OK -- "
+        .text "50/50 TESTS OK -- "
         .byte 0
 .endif
 BNR3_MSG:
@@ -4441,47 +4449,48 @@ rlchar_none:
         jsr     PUSH                    ; and RDLDEF would end on the
         jmp     NEXT                    ; first keystroke
 
-; PRIO! ( task_addr prio -- ): store the 16-bit priority into
+; PRIO! ( prio task_addr -- ): store the 16-bit priority into
 ; TCB_PRIO of the task at task_addr (lower value runs first).
-; Address-first convention (the reverse of ANS '!'): TOS = val = prio.
-; Both cells are consumed (two POPs).
+; ANS order: value (prio) deeper, address on top. Both cells are
+; consumed (two POPs).
 W_PRIO_SET:
-        jsr     POP                     ; SV = prio, TOS = task_addr
-        lda     TOSL
+        jsr     POP                     ; SV = task_addr, TOS = prio
+        lda     SVL
         clc
         adc     #TCB_PRIO
         sta     SCR1
-        lda     TOSH
+        lda     SVH
         adc     #0
         sta     SCR2
         ldy     #0
-        lda     SVL
+        lda     TOSL                    ; prio low
         sta     (SCR1),Y
         iny
-        lda     SVH
+        lda     TOSH                    ; prio high
         sta     (SCR1),Y
-        jsr     POP                     ; pop task_addr -- both consumed
+        jsr     POP                     ; pop prio -- both consumed
         jmp     NEXT
 
-; SEM! ( task_addr sem_addr -- ): store the 16-bit semaphore
+; SEM! ( sem_addr task_addr -- ): store the 16-bit semaphore
 ; address into TCB_SEM of the task at task_addr. A task whose
 ; TCB_SEM != 0 is only scheduled when *sem_addr != 0.
+; ANS order: value (sem_addr) deeper, address on top.
 W_SEM_SET:
-        jsr     POP                     ; SV = sem_addr, TOS = task_addr
-        lda     TOSL
+        jsr     POP                     ; SV = task_addr, TOS = sem_addr
+        lda     SVL
         clc
         adc     #TCB_SEM
         sta     SCR1
-        lda     TOSH
+        lda     SVH
         adc     #0
         sta     SCR2
         ldy     #0
-        lda     SVL
+        lda     TOSL                    ; sem_addr low
         sta     (SCR1),Y
         iny
-        lda     SVH
+        lda     TOSH                    ; sem_addr high
         sta     (SCR1),Y
-        jsr     POP                     ; pop task_addr -- both consumed
+        jsr     POP                     ; pop sem_addr -- both consumed
         jmp     NEXT
 
 ; Phase-5 test-only stashes (page 3, free above TESTFAIL=$030D).
@@ -5483,7 +5492,8 @@ st_t26done:
 st_t27fail:
         jsr     st_fail
 st_t27done:
-        ; --- T28: VARIABLE -- defines T28V; 42 ! stores; @ fetches ---
+        ; --- T28: VARIABLE -- defines T28V; 42 T28V ! stores;
+        ; T28V @ fetches ---
         lda     #28
         sta     CURTEST
         lda     #<TS_defvar
@@ -5517,6 +5527,9 @@ st_t27done:
         lda     TOSL
         cmp     #42
         bne     st_t28fail
+        lda     TOSH                      ; full 16-bit value is 42
+        bne     st_t28fail
+        XCALL   W_DROP                    ; don't leak the 42
         bra     st_t28done
 st_t28fail:
         jsr     st_fail
@@ -6571,23 +6584,30 @@ st_t48done:
         ; 'C!' ( c addr -- ): value deeper, address on top; each must
         ; consume exactly two cells. Native XCALLs pin the stack
         ; balance (STLINE/compile clobbers SCR1/SCR2); STLINE runs the
-        ; threaded path through WORD/FIND/EXEC. ---
+        ; threaded path through WORD/FIND/EXEC. Also pins PRIO!/SEM!
+        ; in the same ANS shape (value deeper, address on top). ---
         lda     #49
         sta     CURTEST
         lda     DSPL
         sta     SCR1                  ; baseline DSP
         lda     DSPH
         sta     SCR2
-        lda     #99
-        jsr     st_pushv              ; x = 99 (value, deeper)
+        lda     #$34
+        sta     SVL                   ; x = $1234: both bytes non-zero,
+        lda     #$12                  ; so the 16-bit little-endian
+        sta     SVH                   ; order is provable
+        jsr     PUSH
         lda     #<TSTVAR
         sta     SVL
         lda     #>TSTVAR
         sta     SVH
         jsr     PUSH                  ; addr = &TSTVAR (on top)
-        XCALL   W_STORE               ; TSTVAR := 99
+        XCALL   W_STORE               ; TSTVAR := $1234
         lda     TSTVAR
-        cmp     #99
+        cmp     #$34                  ; low byte
+        FAILJMP st_t49nf
+        lda     TSTVAR+1
+        cmp     #$12                  ; high byte (LE order proven)
         FAILJMP st_t49nf
         lda     DSPL
         cmp     SCR1                  ; both cells consumed
@@ -6595,13 +6615,18 @@ st_t48done:
         lda     DSPH
         cmp     SCR2
         FAILJMP st_t49nf
-        ; C! ( c addr -- ): one byte stored, two cells consumed
+        ; C! ( c addr -- ): one byte stored, two cells consumed.
+        ; TSTVAR+1 holds $12 from the '!' above, so a buggy 16-bit
+        ; C! (which would write $56 over it) cannot pass.
         lda     DSPL
         sta     SCR1
         lda     DSPH
         sta     SCR2
-        lda     #171
-        jsr     st_pushv              ; c = 171 ($AB, deeper)
+        lda     #$AB
+        sta     SVL                   ; c = $56AB (high byte irrelevant:
+        lda     #$56                  ; C! must store TOSL only)
+        sta     SVH
+        jsr     PUSH
         lda     #<TSTVAR
         sta     SVL
         lda     #>TSTVAR
@@ -6609,15 +6634,74 @@ st_t48done:
         jsr     PUSH                  ; addr (on top)
         XCALL   W_CSTORE              ; TSTVAR low byte := $AB
         lda     TSTVAR
-        cmp     #171
+        cmp     #$AB
         FAILJMP st_t49nf
-        lda     TSTVAR+1              ; high byte untouched
+        lda     TSTVAR+1              ; still $12 -- byte-wise store
+        cmp     #$12
         FAILJMP st_t49nf
         lda     DSPL
         cmp     SCR1
         FAILJMP st_t49nf
         lda     DSPH
         cmp     SCR2
+        FAILJMP st_t49nf
+        ; PRIO! ( prio task_addr -- ): same ANS shape. W_PRIO_SET
+        ; uses SCR1/SCR2 as pointer scratch, so the baseline goes to
+        ; T49BPL/H; T49TCB is a boot-zeroed fake TCB in CI data.
+        lda     DSPL
+        sta     T49BPL
+        lda     DSPH
+        sta     T49BPH
+        lda     #$03
+        sta     SVL                   ; prio = $0203
+        lda     #$02
+        sta     SVH
+        jsr     PUSH                  ; prio (value, deeper)
+        lda     #<T49TCB
+        sta     SVL
+        lda     #>T49TCB
+        sta     SVH
+        jsr     PUSH                  ; task_addr (on top)
+        XCALL   W_PRIO_SET            ; T49TCB+TCB_PRIO := $0203
+        lda     T49TCB+TCB_PRIO
+        cmp     #$03
+        FAILJMP st_t49nf
+        lda     T49TCB+TCB_PRIO+1
+        cmp     #$02
+        FAILJMP st_t49nf
+        lda     DSPL
+        cmp     T49BPL                ; both cells consumed
+        FAILJMP st_t49nf
+        lda     DSPH
+        cmp     T49BPH
+        FAILJMP st_t49nf
+        ; SEM! ( sem_addr task_addr -- ): same ANS shape; TCB_SEM.
+        lda     DSPL
+        sta     T49BPL
+        lda     DSPH
+        sta     T49BPH
+        lda     #$21
+        sta     SVL                   ; sem_addr = $4321
+        lda     #$43
+        sta     SVH
+        jsr     PUSH                  ; sem_addr (value, deeper)
+        lda     #<T49TCB
+        sta     SVL
+        lda     #>T49TCB
+        sta     SVH
+        jsr     PUSH                  ; task_addr (on top)
+        XCALL   W_SEM_SET             ; T49TCB+TCB_SEM := $4321
+        lda     T49TCB+TCB_SEM
+        cmp     #$21
+        FAILJMP st_t49nf
+        lda     T49TCB+TCB_SEM+1
+        cmp     #$43
+        FAILJMP st_t49nf
+        lda     DSPL
+        cmp     T49BPL
+        FAILJMP st_t49nf
+        lda     DSPH
+        cmp     T49BPH
         FAILJMP st_t49nf
         ; threaded path: VARIABLE + '!'/@' and 'C!'/'C@'
         STLINE  TS_49var              ; VARIABLE T49V
@@ -6641,6 +6725,49 @@ st_t48done:
 st_t49nf:
         jsr     st_fail
 st_t49done:
+
+        ; --- T50: < ( a b -- flag ) unsigned: the compare must test
+        ; a < b, not b < a (an early version had the operands swapped
+        ; and 3 5 U< returned 0). Threaded: STLINE runs each line
+        ; through WORD/FIND/EXEC; the flag returns as TOS (1/0, high
+        ; byte always 0). 3 5 / 5 3 / 5 5 cover the equal-high-byte
+        ; branch; 1 256 ($0001 < $0100) covers the high-byte branch. ---
+        lda     #50
+        sta     CURTEST
+        STLINE  TS_50lt              ; 3 5 U< -> 1
+        lda     TOSL
+        cmp     #1
+        FAILJMP st_t50nf
+        lda     TOSH
+        FAILJMP st_t50nf
+        XCALL   W_DROP
+        STLINE  TS_50gt              ; 5 3 U< -> 0
+        lda     TOSL
+        cmp     #0
+        FAILJMP st_t50nf
+        lda     TOSH
+        cmp     #0
+        FAILJMP st_t50nf
+        XCALL   W_DROP
+        STLINE  TS_50eq              ; 5 5 U< -> 0
+        lda     TOSL
+        cmp     #0
+        FAILJMP st_t50nf
+        lda     TOSH
+        cmp     #0
+        FAILJMP st_t50nf
+        XCALL   W_DROP
+        STLINE  TS_50hi              ; 1 256 U< -> 1 ($0001 < $0100)
+        lda     TOSL
+        cmp     #1
+        FAILJMP st_t50nf
+        lda     TOSH
+        FAILJMP st_t50nf
+        XCALL   W_DROP
+        bra     st_t50done
+st_t50nf:
+        jsr     st_fail
+st_t50done:
 
         ; --- report ---
         lda     TESTFAIL
@@ -6987,7 +7114,9 @@ st_wrfile:
         sta     FMODE
         jsr     F_OPEN
         lda     FERR
-        bne     st_wf_fail
+        bne     st_wf_openfail            ; not open: no F_CLOSE (the
+                                          ; incl_nofile/st_t19_wr
+                                          ; convention)
         lda     #FCHAN
         sta     API_PARAMS+0
         lda     WFDATL
@@ -7001,12 +7130,13 @@ st_wrfile:
         lda     #FN_FILE_WRITE
         jsr     FIO_TRIGGER
         lda     API_ERROR
-        bne     st_wf_fail
+        bne     st_wf_closefail
         jsr     F_CLOSE
         lda     #0
         rts
-st_wf_fail:
-        jsr     F_CLOSE
+st_wf_closefail:
+        jsr     F_CLOSE                   ; close the opened handle
+st_wf_openfail:
         lda     #1
         rts
 
@@ -7296,6 +7426,16 @@ TS_49cstore: .text "171 T49V C!"
 TS_49cfetch: .text "T49V C@"
             .byte 0
 
+; T50: < unsigned -- threaded compare lines
+TS_50lt:    .text "3 5 U<"
+            .byte 0
+TS_50gt:    .text "5 3 U<"
+            .byte 0
+TS_50eq:    .text "5 5 U<"
+            .byte 0
+TS_50hi:    .text "1 256 U<"
+            .byte 0
+
 ; editor self-test (T12) line contents, copied into EDLINEBUF
 TS_edAB:    .text "AB"
             .byte 0
@@ -7322,6 +7462,12 @@ T6DEF:
 ; test variable for the DO/LOOP body
         .byte 0                         ; pad (keep word alignment simple)
 TSTVAR: .word 0
+
+; fake 8-byte TCB slot for the T49 native PRIO!/SEM! order checks:
+; PRIO! writes at +TCB_PRIO (6..7), SEM! at +TCB_SEM (2..3), so the
+; slot must span at least offset 7. Boot-zeroed CI data; nothing else
+; references it.
+T49TCB:  .fill 8, 0
 
 ; pre-built DTC definition (ANS '!'): TSTVAR:=0; 3 0 DO TSTVAR DUP @ 1+ SWAP !
 ; LOOP; TSTVAR @
@@ -7409,15 +7555,15 @@ RLNULL:                              ; [0]
 ; SPAWN ( xt prio -- task_addr ): convenience wrapper -- CREATE_TASK
 ; with xt, set the task's priority (PRIO!), then ADD_TASK. Returns
 ; the task address. Stack trace: [xt prio] SWAP -> [prio xt]
-; CREATE_TASK -> [prio task] DUP >R -> [prio task] SWAP PRIO! -> []
-; R> -> [task] DUP ADD_TASK -> [task].
+; CREATE_TASK -> [prio task] DUP >R -> [prio task] PRIO! -> []
+; R> -> [task] DUP ADD_TASK -> [task]. (PRIO! is ANS-order, so
+; [prio task] needs no SWAP.)
 SPAWNDEF:
         .byte $20, <DOCOL, >DOCOL    ; CFA: jsr DOCOL
         .word W_SWAP
         .word W_CREATE_TASK
         .word W_DUP
         .word W_TO_R
-        .word W_SWAP
         .word W_PRIO_SET
         .word W_FROM_R
         .word W_DUP
