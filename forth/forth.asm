@@ -18,11 +18,11 @@
 ;
 ; Build & test (from the forth/ directory):
 ;   ./run.sh     assemble + run in the emulator (window)
-;   ./test.sh    headless CI build: -D TESTBOOT=1, runs the 50-test
+;   ./test.sh    headless CI build: -D TESTBOOT=1, runs the 51-test
 ;                boot self-test (debug port -> stderr)
 ;   ./make_hw.sh real-hardware image (FORTHBOOT.neo)
 ; TESTBOOT selects the boot path: =1 (CI) assembles in and runs the
-; 50-test boot self-test; =0 (production: run.sh, make_hw.sh) assembles
+; 51-test boot self-test; =0 (production: run.sh, make_hw.sh) assembles
 ; the self-test -- code, helpers, messages and data -- OUT entirely and
 ; boots straight to logo + banner + REPL. 64tass has no "is-defined"
 ; test, so TESTBOOT must always be passed with -D (a bare
@@ -112,6 +112,8 @@ WBCNTL  = $014                         ; WORDS_BUILD: 16-bit length of the
 WBCNTH  = $015                         ; built " NAME1 NAME2 ..." list
 T43A    = $016                         ; T43: &BG_CNT stash ($16-$1F free)
 T43B    = $018                         ; T43: safety-cap counter ($18/$19)
+T51A    = $01A                         ; T51: &T51CNT stash for the poll
+T51B    = $01C                         ; T51: safety-cap counter ($1C/$1D)
 T49BPL  = $0B0                         ; T49: DSP baseline stash for the
 T49BPH  = $0B1                         ; native PRIO!/SEM! checks. $B0/$B1
                                        ; are free; SCR1/SCR2 cannot hold the
@@ -391,7 +393,7 @@ entry:
 .endif
         jsr     FORTH_INIT
 .if TESTBOOT
-        ; CI build (-D TESTBOOT=1): run the 50-test boot self-test.
+        ; CI build (-D TESTBOOT=1): run the 51-test boot self-test.
         ; On PASS, st_pp_done wipes the console, draws the logo band
         ; and prints the banner; a FAIL halts at boot_fail.
         lda     #'2'
@@ -952,8 +954,8 @@ pdec_ploop:
 ; BANNER: startup message on the video console, printed by STARTUP_VIDEO
 ; right after the logo and the cursor park:
 ;   NEO6502 FORTH  (65C02 DTC + MULTITASKING)
-;   [50/50 TESTS OK -- ]N BYTES FREE -- TYPE WORDS
-;   (the "50/50 TESTS OK -- " prefix appears only in the CI build,
+;   [51/51 TESTS OK -- ]N BYTES FREE -- TYPE WORDS
+;   (the "51/51 TESTS OK -- " prefix appears only in the CI build,
 ;   -D TESTBOOT=1; the blank line lets the > prompt start neatly)
 ; N = EDTXTBASE - DP: the runtime dictionary's growth room below the
 ; $8000 editor text store (LOAD enforces the same bound).
@@ -970,7 +972,7 @@ bn_c1:
         jsr     WriteCharacter
         ldx     #0
 .if TESTBOOT
-bn_l2:                            ; "50/50 TESTS OK -- " prefix (CI only)
+bn_l2:                            ; "51/51 TESTS OK -- " prefix (CI only)
         lda     BNR2_MSG,X
         beq     bn_num
         jsr     WriteCharacter
@@ -1008,7 +1010,7 @@ BNR1_MSG:
         .byte 0
 .if TESTBOOT
 BNR2_MSG:
-        .text "50/50 TESTS OK -- "
+        .text "51/51 TESTS OK -- "
         .byte 0
 .endif
 BNR3_MSG:
@@ -1881,6 +1883,11 @@ W_MSQ:
         jmp     NEXT
 
 ; ' ( -- xt ): parse the next word and push its execution token.
+; Interpret level only: it parses the INPUT STREAM, and inside a
+; compiled definition there is none (the error path pushes nothing
+; and marks the debug port). To resolve a word while compiling,
+; use [ ' NAME ] -- [ drops to interpret state so ' parses the
+; live line and pushes the xt, ] resumes compilation.
 W_TICK:
         jsr     WORD
         lda     NAMBUF
@@ -2744,6 +2751,34 @@ W_SEMI:
         lda     #0
         sta     STATE
         rts
+
+;***************************************************************
+; W_LBRACK ( [ ): enter interpretive state (STATE := 0).
+; IMMEDIATE: at compile time EXEC_INDIRECT runs it (rts-style,
+; ends below); at interpret level the immediate-skip in EXEC_LINE
+; makes it a harmless no-op (STATE is already 0 there). Lets a
+; definition interpret part of its own line -- e.g. [ ' NAME ]
+; resolves NAME against the live input stream and pushes its xt,
+; which the compiled tail of the definition consumes at runtime.
+;***************************************************************
+W_LBRACK:
+        lda     #0
+        sta     STATE
+        rts
+
+;***************************************************************
+; W_RBRACK ( ] ): resume compile state (STATE := 1). NON-immediate
+; and threaded-style (ends jmp NEXT): after [ it is interpreted
+; (STATE = 0), so EXEC_XT runs it and the thread must continue on
+; to W_RETURN. Accepted rough edge: typing ] at top level sets
+; STATE = 1 with no definition open -- the next word compiles as
+; dictionary garbage until a stray ';' clears STATE (ANS leaves ]
+; at top level undefined too).
+;***************************************************************
+W_RBRACK:
+        lda     #1
+        sta     STATE
+        jmp     NEXT
 
 ;***************************************************************
 ; W_COLON ( : ): the name was already parsed into NAMBUF by the
@@ -6769,6 +6804,77 @@ st_t50nf:
         jsr     st_fail
 st_t50done:
 
+        ; --- T51: [ ] compile-state switching. [ is IMMEDIATE: at
+        ; compile time EXEC_INDIRECT runs it (STATE := 0) so the words
+        ; that follow are interpreted; at top level the immediate-skip
+        ; makes it a harmless no-op. ] is threaded (EXEC_XT from
+        ; interpret level): STATE := 1, compilation resumes.
+        ; Part A proves the switch by timing: [ 42 T51V ! ] must store
+        ; at COMPILE time (a build without [ ] compiles 42 T51V !
+        ; instead and T51V stays 0, so the fetch fails). Part B proves
+        ; ' resolves inside [ ]: the xt is pushed at compile time, the
+        ; compiled 5 SPAWN DROP tail launches T51INC (T51CNT := 1) and
+        ; MAIN polls it with the T43 safety-cap shape (T51B, cap 2048).
+        ; Part C pins top-level [ as a no-op around a sentinel. ---
+        lda     #51
+        sta     CURTEST
+        STLINE  TS_51var              ; VARIABLE T51V (cell := 0)
+        STLINE  TS_51def              ; : T51FN [ 42 T51V ! ] ;
+        STLINE  TS_51fetch            ; T51V @ -> TOS = 42: stored at
+        lda     TOSL                  ; COMPILE time, not at runtime
+        cmp     #42
+        FAILJMP st_t51nf
+        lda     TOSH
+        FAILJMP st_t51nf
+        XCALL   W_DROP
+        STLINE  TS_51cnt              ; VARIABLE T51CNT T51CNT -> &T51CNT
+        lda     TOSL
+        sta     T51A
+        lda     TOSH
+        sta     T51A+1
+        XCALL   W_DROP
+        STLINE  TS_51inc              ; : T51INC T51CNT @ 1 + T51CNT ! ;
+        stz     T51B                  ; safety counter = 0
+        stz     T51B+1
+        STLINE  TS_51def2             ; : T51FN2 [ ' T51INC ] 5 SPAWN DROP ;
+        STLINE  TS_51run2             ; T51FN2: consumes the compile-time
+        st_t51loop:                   ; xt, spawns T51INC, drops task_addr
+        XCALL   W_KEYQ                ; KEY? -> c (headless: always 0)
+        XCALL   W_DROP                ; drop c
+        XCALL   W_PAUSE               ; yield; T51INC runs & halts
+        ldy     #0
+        lda     (T51A),Y              ; T51CNT
+        cmp     #1
+        beq     st_t51fin
+        inc     T51B                  ; safety counter++
+        bne     st_t51chk
+        inc     T51B+1
+st_t51chk:
+        lda     T51B+1
+        cmp     #8
+        bcs     st_t51fail            ; > 2048 iterations: T51INC stuck
+        bra     st_t51loop
+st_t51fin:
+        lda     #77                   ; sentinel below the exchange
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH                  ; TOS = 77
+        STLINE  TS_51brk              ; [ -> immediate skip, no effect
+        lda     TOSL                  ; sentinel must survive
+        cmp     #77
+        FAILJMP st_t51fail
+        lda     TOSH
+        FAILJMP st_t51fail
+        XCALL   W_DROP
+        bra     st_t51done
+st_t51nf:
+        jsr     st_fail
+        bra     st_t51done
+st_t51fail:
+        jsr     st_fail
+st_t51done:
+
         ; --- report ---
         lda     TESTFAIL
         bne     st_rf            ; failures: tramp below (short branch)
@@ -7169,7 +7275,7 @@ TS_words:   .text "WORDS"
 ; T17: exact expected WORDS output (newest first, one leading
 ; space per name, then NUL). Must mirror the DEFW chain below.
 TS_words_exp:
-            .text " SPAWN SEM! PRIO! KEY? NOTE SFX BEEP"
+            .text " ] [ SPAWN SEM! PRIO! KEY? NOTE SFX BEEP"
             .text " SND-CH-RESET SND-RESET SPR-HIT SPR-HIDE"
             .text " SPR-SET SPR-RESET ELLIPSE RECT LINE PLOT"
             .text " COLOR CLS MS PAUSE ADD_TASK CREATE_TASK I"
@@ -7434,6 +7540,25 @@ TS_50gt:    .text "5 3 U<"
 TS_50eq:    .text "5 5 U<"
             .byte 0
 TS_50hi:    .text "1 256 U<"
+            .byte 0
+
+; T51: [ ] compile-state switching -- Part A compile-time-store lines,
+; Part B ' -inside-[ ] spawn fixtures, Part C top-level [
+TS_51var:   .text "VARIABLE T51V"
+            .byte 0
+TS_51def:   .text ": T51FN [ 42 T51V ! ] ;"
+            .byte 0
+TS_51fetch: .text "T51V @"
+            .byte 0
+TS_51cnt:   .text "VARIABLE T51CNT T51CNT"
+            .byte 0
+TS_51inc:   .text ": T51INC T51CNT @ 1 + T51CNT ! ;"
+            .byte 0
+TS_51def2:  .text ": T51FN2 [ ' T51INC ] 5 SPAWN DROP ;"
+            .byte 0
+TS_51run2:  .text "T51FN2"
+            .byte 0
+TS_51brk:   .text "["
             .byte 0
 
 ; editor self-test (T12) line contents, copied into EDLINEBUF
@@ -7717,8 +7842,10 @@ H_KEYQ:    DEFW H_NOTE,        4,        W_KEYQ,       "KEY?"
 H_PRIOSET: DEFW H_KEYQ,        5,        W_PRIO_SET,   "PRIO!"
 H_SEMSET:  DEFW H_PRIOSET,     4,        W_SEM_SET,    "SEM!"
 H_SPAWN:   DEFW H_SEMSET,      5,        SPAWNDEF,     "SPAWN"
+H_LBRACK:  DEFW H_SPAWN,       1|$40,    W_LBRACK,     "["
+H_RBRACK:  DEFW H_LBRACK,      1,        W_RBRACK,     "]"
 
-LAST_WORD = H_SPAWN
+LAST_WORD = H_RBRACK
 DICT_END  = *
 
 ;***************************************************************

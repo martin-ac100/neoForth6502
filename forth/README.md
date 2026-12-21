@@ -24,14 +24,14 @@ drawn across the top (`DRAW_LOGO`, a table-driven renderer over the static
     N BYTES FREE -- TYPE WORDS
 
 (N = `$8000 - HERE`, the dictionary's growth room below the editor text
-store — 23,583 bytes at boot), followed by a blank line so the `> ` prompt
+store — 23,559 bytes at boot), followed by a blank line so the `> ` prompt
 starts neatly underneath, and it drops into the interactive loop.
 
-The 50-test boot self-test is CI-only: `test.sh` assembles with
+The 51-test boot self-test is CI-only: `test.sh` assembles with
 `-D TESTBOOT=1` and runs it at boot (reported on the debug port, i.e. the
 emulator's stderr — `FORTH SELF-TEST: PASS`); on PASS the dictionary
 (`DP`/`LAST`) and the scheduler (`FIRST_TASK`/`CUR_TASK`) are reset to boot
-state, and the banner's second line gains a `50/50 TESTS OK -- ` prefix.
+state, and the banner's second line gains a `51/51 TESTS OK -- ` prefix.
 On FAIL the console shows `FORTH SELF-TEST: FAIL` instead and the machine
 halts (the debug-port report is the only place the failing test numbers
 appear). The production build omits the self-test entirely — the test code
@@ -42,7 +42,7 @@ is still in the source, just not run.
 | | | | |
 |---|---|---|---|
 | `+` `-` `*` `NEGATE` | `=` `U<` | `DUP` `DROP` `SWAP` `OVER` `NIP` | `@` `!` `C@` `C!` |
-| `EMIT` `CR` `SPACE` `KEY` `KEY?` `TYPE` | `.` `U.` | `HEX` `DEC` `BASE!` | `:` `;` |
+| `EMIT` `CR` `SPACE` `KEY` `KEY?` `TYPE` | `.` `U.` | `HEX` `DEC` `BASE!` | `:` `;` `[` `]` |
 | `IF` `ELSE` `THEN` | `BEGIN` `UNTIL` | `DO` `LOOP` `I` | `SAVE` `LOAD` `INCLUDE` `EDIT` |
 | `'` | `HERE` `ALLOT` | `VARIABLE` | `>R` `R>` |
 | `MS?` | `WORDS` | | |
@@ -78,8 +78,17 @@ is still in the source, just not run.
   self-test builds the list through a 16-bit pointer into `$A000` scratch
   (the old `$0640` `WRDBUF` had an 8-bit index and wrapped past 256 bytes).
 - `'` (tick) parses the next word and pushes its execution token (xt); the xt
-  can be run with `EXEC`-style threading or compared. `HERE` pushes the next
-  free dictionary byte and `ALLOT` advances `DP` by that many bytes.
+  can be run with `EXEC`-style threading or compared. It reads the **input
+  stream**, so it only works at interpret level — inside a `: … ;` body there
+  is no live line to parse (the error path pushes nothing). To resolve a word
+  while compiling, wrap it in `[ ]`: `[ ' NAME ]` drops to interpret state so
+  `'` parses the live line and pushes the xt, and the compiled tail of the
+  definition consumes it at runtime (e.g. `[ ' BG-DEMO ] 5 SPAWN DROP`).
+  `[` is immediate — at top level it is a skipped no-op; `]` is not, so
+  typing it at top level arms compilation with no definition open until a
+  stray `;` clears `STATE` (user error; ANS leaves it undefined too).
+  `HERE` pushes the next free dictionary byte and `ALLOT` advances `DP` by
+  that many bytes.
 - `VARIABLE name` defines a word whose code field (`jsr DOVAR`) pushes the
   address of a 2-byte data cell; use `!`/`@` to store and fetch it. `!` is
   ANS-standard `( x addr -- )` — the value goes deeper and the address ends
@@ -238,7 +247,7 @@ PAUSE                                  \ let it run
 
 | Region | Use |
 |---|---|
-| `$0800`– | code, then the dictionary (grows up from `DICT_END`, just past the last static header — 23,583 B of room up to `$8000`) |
+| `$0800`– | code, then the dictionary (grows up from `DICT_END`, just past the last static header — 23,559 B of room up to `$8000`) |
 | `$0400` | editor line scratch (`EDLINEBUF`) |
 | `$0500` | text input buffer (`TIB`) |
 | `$0200` | Forth return stack (grows up) |
@@ -320,7 +329,7 @@ threaded code — no interpreted dispatch loop, no tagged triples:
   region the runtime dictionary grows up through. It is *not* at the spec's
   `$0700`: historically `WORDS`' `WRDBUF` at `$0640` grew into that region
   (that buffer is gone — `WORDS` streams now — but `MAIN_TCB` stays put).
-- `test.sh` assembles with `-D TESTBOOT=1` (the 50-test boot self-test),
+- `test.sh` assembles with `-D TESTBOOT=1` (the 51-test boot self-test),
   runs with `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy` and a
   timeout; exit 124 (still running at timeout) + the PASS banner means success.
   `run.sh`/`make_hw.sh` build with `-D TESTBOOT=0` and skip the self-test.

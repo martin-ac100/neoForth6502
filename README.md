@@ -14,7 +14,7 @@ editor text store), and the REPL prompt.*
 
 Everything lives in a single source file — `forth/forth.asm` (~7,700 lines):
 dictionary, compiler, interpreter, screen-editor integration, file I/O,
-graphics/sprite/sound primitives, cooperative multitasking, and a 50-test
+graphics/sprite/sound primitives, cooperative multitasking, and a 51-test
 headless boot self-test (CI build only — see *Self-test*).
 
 ## Repository layout
@@ -39,7 +39,7 @@ cd forth
 ./make_hw.sh  # real hardware: wrap the image for the Neo6502/Neo6502PC
 ```
 
-`test.sh` assembles with `-D TESTBOOT=1` (the 50-test boot self-test is
+`test.sh` assembles with `-D TESTBOOT=1` (the 51-test boot self-test is
 compiled in and run) and symbols (`--labels forth.lbl --vice-labels
 --map forth.map`), boots the image cold at `$0800` with dummy SDL drivers and
 a fresh temporary storage directory, and requires exit code 124 (the machine
@@ -121,13 +121,13 @@ stripes), and below it the banner:
 
 followed by a blank line, so the `> ` prompt starts neatly underneath
 (N is the dictionary's growth room below the `$8000` editor text store —
-23,583 bytes at boot). The production build (`run.sh`/`make_hw.sh`,
+23,559 bytes at boot). The production build (`run.sh`/`make_hw.sh`,
 `-D TESTBOOT=0`) goes straight from init to this: no self-test at boot.
-The 50-test self-test runs only in the CI build (`test.sh`,
+The 51-test self-test runs only in the CI build (`test.sh`,
 `-D TESTBOOT=1`); there its report (including the `PASS` banner) goes only
 to the kernel debug port — the serial line on hardware, stderr in the
 emulator — never to the video console, and the banner's second line gains
-a `50/50 TESTS OK -- ` prefix. In the test build, if the self-test fails,
+a `51/51 TESTS OK -- ` prefix. In the test build, if the self-test fails,
 the console shows `FORTH SELF-TEST: FAIL` instead of the logo and the
 machine halts, so a missing logo is itself the failure signal. (The
 emulator also prints its own file/editor traces — `FIS*`/`ED:` lines — to
@@ -143,7 +143,7 @@ entry ($0800):  sei / cld / SP = $FF
            →  TESTBOOT?      CI build (-D TESTBOOT=1) only — the
            │                 production build (-D TESTBOOT=0) skips
            │                 straight to the video startup:
-           │                 SELF_TEST — 50 tests, results on the
+           │                 SELF_TEST — 51 tests, results on the
            │                 debug port; on PASS DP/LAST and
            │                 FIRST_TASK/CUR_TASK are reset to boot
            │                 state so the REPL starts clean; on FAIL:
@@ -154,7 +154,7 @@ entry ($0800):  sei / cld / SP = $FF
                        bytecode table), then the banner:
                        "NEO6502 FORTH ..." / "N BYTES FREE -- TYPE
                        WORDS" (N = $8000 - HERE; the TESTBOOT build
-                       prefixes "50/50 TESTS OK -- ")
+                       prefixes "51/51 TESTS OK -- ")
                        → main_loop (PROMPT / READ_LINE / EXEC_LINE)
 ```
 
@@ -223,7 +223,7 @@ code-field address (CFA) points at its body, and bodies are threaded code.
 | `$0500`–`$05FF` | text input buffer (TIB) |
 | `$0600`–`$06FF` | file-I/O + editor scratch (save header `HDRBUF`, editor state); `$0640`– free (the old `WRDBUF` is gone — `WORDS` streams, and the test list is built at `$A000` through a 16-bit pointer) |
 | `$0800`– | code, then the static dictionary; `DICT_END` just past the last header |
-| `$0800`+DP↑ | runtime dictionary (`HERE`/`ALLOT`, `VARIABLE`, colon bodies, task TCBs) — grows up to `$8000` (23,583 B of room) |
+| `$0800`+DP↑ | runtime dictionary (`HERE`/`ALLOT`, `VARIABLE`, colon bodies, task TCBs) — grows up to `$8000` (23,559 B of room) |
 | `$8000`– | editor text store (grows up; keep clear of the dictionary) |
 | `$A000` | `WBSDAT` — WORDS_BUILD self-test list (~800 B, test build only) |
 | `$BFF0`↓ | data stack (`DATASTK`, grows down) |
@@ -345,7 +345,7 @@ the handshake, the store operations and `ED_RUN` (T48) directly.
 
 ## Self-test
 
-The 50 tests run at boot **only in the CI build** (`test.sh`,
+The 51 tests run at boot **only in the CI build** (`test.sh`,
 `-D TESTBOOT=1`); the production build (`run.sh`/`make_hw.sh`,
 `-D TESTBOOT=0`) skips them and boots straight to the REPL. In the test
 build they run headlessly and report on the debug port
@@ -395,7 +395,13 @@ checked natively (stack-balance sentinels, plus a boot-zeroed fake TCB for
 `WORD`/`FIND`/`EXEC` path (`42 T49V !` → `T49V @` → 42; `171 T49V C!` →
 `T49V C@` → 171). T50 pins `U<`: `3 5 U<` → 1, `5 3 U<` → 0, `5 5 U<` → 0
 and `1 256 U<` → 1 — the unsigned compare once had its operands swapped, so
-`3 5 U<` returned 0.
+`3 5 U<` returned 0. T51 pins the compile-state pair `[` `]`: inside a
+definition `[ 42 T51V ! ]` must store at **compile** time (the timing-
+distinguishable check — a build without `[` compiles `42 T51V !` into the
+body instead and `T51V @` returns 0), `[ ' T51INC ]` must resolve the tick
+against the live line and `SPAWN` the word (proving `'` works inside a
+definition via `[ ]`), and a top-level `[` must be a no-op around a
+sentinel.
 
 Hard-won lessons are encoded in the test suite itself:
 
