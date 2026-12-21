@@ -18,11 +18,11 @@
 ;
 ; Build & test (from the forth/ directory):
 ;   ./run.sh     assemble + run in the emulator (window)
-;   ./test.sh    headless CI build: -D TESTBOOT=1, runs the 48-test
+;   ./test.sh    headless CI build: -D TESTBOOT=1, runs the 49-test
 ;                boot self-test (debug port -> stderr)
 ;   ./make_hw.sh real-hardware image (FORTHBOOT.neo)
 ; TESTBOOT selects the boot path: =1 (CI) assembles in and runs the
-; 48-test boot self-test; =0 (production: run.sh, make_hw.sh) assembles
+; 49-test boot self-test; =0 (production: run.sh, make_hw.sh) assembles
 ; the self-test -- code, helpers, messages and data -- OUT entirely and
 ; boots straight to logo + banner + REPL. 64tass has no "is-defined"
 ; test, so TESTBOOT must always be passed with -D (a bare
@@ -168,9 +168,11 @@ WBSDAT  = $A000                       ; WORDS_BUILD scratch: the built list
                                       ; breaking every later FIND. $A000
                                       ; clears the whole dictionary zone with
                                       ; room for the list and stays below the
-                                      ; data stack ($BFF0). T38's move scratch
-                                      ; lives at $4800, clear of the self-test
-                                      ; dictionary peak (~$42xx). The old
+                                      ; data stack ($BFF0). T38's move
+                                      ; scratch is DP-relative (the first
+                                      ; page above DP) -- a fixed address
+                                      ; collides with the dictionary as the
+                                      ; image grows. The old
                                       ; WRDBUF at $0640 had an 8-bit index
                                       ; -- the list wrapped/truncated past
                                       ; 255 bytes (WORDS regression, T39).
@@ -381,7 +383,7 @@ entry:
 .endif
         jsr     FORTH_INIT
 .if TESTBOOT
-        ; CI build (-D TESTBOOT=1): run the 48-test boot self-test.
+        ; CI build (-D TESTBOOT=1): run the 49-test boot self-test.
         ; On PASS, st_pp_done wipes the console, draws the logo band
         ; and prints the banner; a FAIL halts at boot_fail.
         lda     #'2'
@@ -749,20 +751,20 @@ W_FETCH:
         sta     TOSH
         jmp     NEXT
 
-; ! ( addr v -- )
+; ! ( x addr -- )   (ANS: value deeper, address on top)
 W_STORE:
-        jsr     POP                 ; SV = v, TOS = addr
-        lda     TOSL
+        jsr     POP                 ; SV = addr, TOS = x
+        lda     SVL
         sta     JSRPL
-        lda     TOSH
+        lda     SVH
         sta     JSRPH
         ldy     #0
-        lda     SVL                 ; v low
+        lda     TOSL                ; x low
         sta     (JSRPL),Y
         iny
-        lda     SVH                 ; v high
+        lda     TOSH                ; x high
         sta     (JSRPL),Y
-        jsr     POP                 ; pop addr -- both cells consumed
+        jsr     POP                 ; pop x -- both cells consumed
         jmp     NEXT
 
 ; C@ ( addr -- c )
@@ -778,17 +780,17 @@ W_CFETCH:
         sta     TOSH
         jmp     NEXT
 
-; C! ( addr c -- )
+; C! ( c addr -- )   (ANS: value deeper, address on top)
 W_CSTORE:
-        jsr     POP                 ; SV = c, TOS = addr
-        lda     TOSL
+        jsr     POP                 ; SV = addr, TOS = c
+        lda     SVL
         sta     JSRPL
-        lda     TOSH
+        lda     SVH
         sta     JSRPH
         ldy     #0
-        lda     SVL                 ; c
+        lda     TOSL                ; c
         sta     (JSRPL),Y
-        jsr     POP                 ; pop addr -- both cells consumed
+        jsr     POP                 ; pop c -- both cells consumed
         jmp     NEXT
 
 ; --- I/O ---
@@ -942,8 +944,8 @@ pdec_ploop:
 ; BANNER: startup message on the video console, printed by STARTUP_VIDEO
 ; right after the logo and the cursor park:
 ;   NEO6502 FORTH  (65C02 DTC + MULTITASKING)
-;   [48/48 TESTS OK -- ]N BYTES FREE -- TYPE WORDS
-;   (the "48/48 TESTS OK -- " prefix appears only in the CI build,
+;   [49/49 TESTS OK -- ]N BYTES FREE -- TYPE WORDS
+;   (the "49/49 TESTS OK -- " prefix appears only in the CI build,
 ;   -D TESTBOOT=1; the blank line lets the > prompt start neatly)
 ; N = EDTXTBASE - DP: the runtime dictionary's growth room below the
 ; $8000 editor text store (LOAD enforces the same bound).
@@ -960,7 +962,7 @@ bn_c1:
         jsr     WriteCharacter
         ldx     #0
 .if TESTBOOT
-bn_l2:                            ; "48/48 TESTS OK -- " prefix (CI only)
+bn_l2:                            ; "49/49 TESTS OK -- " prefix (CI only)
         lda     BNR2_MSG,X
         beq     bn_num
         jsr     WriteCharacter
@@ -998,7 +1000,7 @@ BNR1_MSG:
         .byte 0
 .if TESTBOOT
 BNR2_MSG:
-        .text "48/48 TESTS OK -- "
+        .text "49/49 TESTS OK -- "
         .byte 0
 .endif
 BNR3_MSG:
@@ -4441,8 +4443,8 @@ rlchar_none:
 
 ; PRIO! ( task_addr prio -- ): store the 16-bit priority into
 ; TCB_PRIO of the task at task_addr (lower value runs first).
-; ( addr val -- ) convention: TOS = val = prio. Like !, both cells
-; are consumed (two POPs).
+; Address-first convention (the reverse of ANS '!'): TOS = val = prio.
+; Both cells are consumed (two POPs).
 W_PRIO_SET:
         jsr     POP                     ; SV = prio, TOS = task_addr
         lda     TOSL
@@ -5296,20 +5298,21 @@ st_t21done:
 
         ; --- T22: ! consumes BOTH cells. The old code stored then
         ; popped only one cell, leaking the address. Verify the store
-        ; happened AND DSP returned to its baseline. ---
+        ; happened AND DSP returned to its baseline. ANS order:
+        ; value (99) deeper, address (&TSTVAR) on top. ---
         lda     #22
         sta     CURTEST
         lda     DSPL
         sta     SCR1                  ; baseline DSP
         lda     DSPH
         sta     SCR2
+        lda     #99
+        jsr     st_pushv              ; push 99 (value, deeper)
         lda     #<TSTVAR
         sta     SVL
         lda     #>TSTVAR
         sta     SVH
-        jsr     PUSH                  ; push &TSTVAR
-        lda     #99
-        jsr     st_pushv              ; push 99
+        jsr     PUSH                  ; push &TSTVAR (address, on top)
         XCALL W_STORE               ; TSTVAR := 99 (must consume both)
         lda     TSTVAR
         cmp     #99
@@ -5498,7 +5501,7 @@ st_t27done:
         jsr     FIND
         lda     FNDOK
         beq     st_t28fail
-        ; T28V 42 !  then  T28V @ -> 42
+        ; 42 T28V !  then  T28V @ -> 42
         lda     #<TS_varstore
         sta     SCRPTL
         lda     #>TS_varstore
@@ -5661,7 +5664,7 @@ st_t32done:
         ; --- T33: semaphore gating ---
         ; TA33 is created with TCB_SEM = &SEM_data (SEM starts at 0).
         ; While *sem == 0 the scheduler skips it: main's PAUSE returns
-        ; with VA33 still 0. After "SEM 1 !" the task is ready: the
+        ; with VA33 still 0. After "1 SEM !" the task is ready: the
         ; next PAUSE lets it run (VA33 = 1) and halt.
         lda     #33
         sta     CURTEST
@@ -5712,7 +5715,7 @@ st_t33s1:
         jmp     st_t33fail             ; VA33 must still be 0
 st_t33c1:
         XCALL W_DROP
-        STLINE  TS_t33sig              ; "SEM 1 !" -> *sem = 1
+        STLINE  TS_t33sig              ; "1 SEM !" -> *sem = 1
         STLINE  TS_t33pause            ; PAUSE -> TA33 runs & halts
         STLINE  TS_t33va
         lda     TOSL
@@ -5908,31 +5911,42 @@ st_t37done:
         ; add. It used to add only EDCNT's low byte (inc EDSRC+1 on
         ; carry, never adding EDCNT+1), so for counts >= 256 the end
         ; pointers landed 256 bytes short and the backwards copy moved
-        ; the wrong block. Move 261 ($0105) bytes from $4800 to $4A00
-        ; (scratch clear of the runtime dictionary's peak: by now the
-        ; self-test's headers reach ~$42xx, so the old $4000/$4200
-        ; region would have overwritten them; the editor store lives at
-        ; $8000 and is unused after T12/T19) and verify the moved
-        ; block + restored pointers. ---
+        ; the wrong block. Move 261 ($0105) bytes src -> dst (dst =
+        ; src + $200) in DP-relative scratch and verify the moved
+        ; block + restored pointers. Scratch = the first page entirely
+        ; above DP: DP is the runtime allocation top (words and task
+        ; TCBs grow upward from it) and T38 allocates nothing, so that
+        ; page and the three above it are free heap. A FIXED address
+        ; here is a landmine: when T49 grew the image, boot DP rose
+        ; $137 and the dictionary reached into the old $4800 scratch,
+        ; so the zeroing clobbered live dictionary entries and every
+        ; later FIND failed (?E flood, T39-T48 all failed). DP-relative
+        ; scratch stays clear at any image size (it only needs to stay
+        ; below the $8000 editor store, a huge margin). ---
         lda     #38
         sta     CURTEST
-        ; zero $4800-$4BFF (4 pages) via the SCR1/2 pointer
-        lda     #$48
+        ; SCR3 = SCR1/2 = (DPH+1)<<8 = first page strictly above DP.
+        ; SCR3 survives ED_MOVDN (it clobbers only A/X/Y), so the
+        ; base stays available for the verify/restore checks.
+        lda     DPH
+        clc
+        adc     #1
+        sta     SCR3
         sta     SCR2
         stz     SCR1
-        ldy     #0
+        ; zero base..base+$3FF (4 pages) via the SCR1/2 pointer
+        ldx     #4
+t38_zp: ldy     #0
         lda     #0
 t38_zl: sta     (SCR1),Y
         iny
         bne     t38_zl
         inc     SCR2
-        lda     SCR2
-        cmp     #$4C
-        bne     t38_zl
-        ; src block $4800..$4904 (261 bytes): pattern $50+i
-        lda     #$48
+        dex
+        bne     t38_zp
+        ; src block base..base+$104 (261 bytes): pattern $50+i
+        lda     SCR3
         sta     SCR2
-        stz     SCR1
         ldy     #0
 t38_p1: tya
         clc
@@ -5940,7 +5954,7 @@ t38_p1: tya
         sta     (SCR1),Y
         iny
         bne     t38_p1
-        inc     SCR2                    ; $4900
+        inc     SCR2                    ; base+$100
         ldy     #0
 t38_p2: tya
         clc
@@ -5949,22 +5963,25 @@ t38_p2: tya
         iny
         cpy     #5
         bne     t38_p2
-        ; EDSRC = $4800, EDDST = $4A00 (above src), EDCNT = $0105
+        ; EDSRC = base, EDDST = base+$200 (above src), EDCNT = $0105
         stz     EDSRC
-        lda     #$48
+        lda     SCR3
         sta     EDSRC+1
         stz     EDDST
-        lda     #$4A
+        lda     SCR3
+        clc
+        adc     #2
         sta     EDDST+1
         lda     #$05
         sta     EDCNT
         lda     #$01
         sta     EDCNT+1
         jsr     ED_MOVDN
-        ; verify dst block $4A00..$4B04 == pattern $50+i
-        lda     #$4A
+        ; verify dst block base+$200..base+$304 == pattern $50+i
+        lda     SCR3
+        clc
+        adc     #2
         sta     SCR2
-        stz     SCR1
         ldy     #0
 t38_v1: tya
         clc
@@ -5973,7 +5990,7 @@ t38_v1: tya
         bne     st_t38fail
         iny
         bne     t38_v1
-        inc     SCR2                    ; $4B00
+        inc     SCR2                    ; base+$300
         ldy     #0
 t38_v2: tya
         clc
@@ -5987,12 +6004,14 @@ t38_v2: tya
         lda     EDSRC
         bne     st_t38fail
         lda     EDSRC+1
-        cmp     #$48
+        cmp     SCR3                    ; = base
         bne     st_t38fail
         lda     EDDST
         bne     st_t38fail
         lda     EDDST+1
-        cmp     #$4A
+        sec
+        sbc     SCR3                    ; = base + $200
+        cmp     #$02
         bne     st_t38fail
         bra     st_t38done
 st_t38fail:
@@ -6548,6 +6567,81 @@ st_t48nf:
         jsr     st_fail
 st_t48done:
 
+        ; --- T49: ANS store semantics -- '!' ( x addr -- ) and
+        ; 'C!' ( c addr -- ): value deeper, address on top; each must
+        ; consume exactly two cells. Native XCALLs pin the stack
+        ; balance (STLINE/compile clobbers SCR1/SCR2); STLINE runs the
+        ; threaded path through WORD/FIND/EXEC. ---
+        lda     #49
+        sta     CURTEST
+        lda     DSPL
+        sta     SCR1                  ; baseline DSP
+        lda     DSPH
+        sta     SCR2
+        lda     #99
+        jsr     st_pushv              ; x = 99 (value, deeper)
+        lda     #<TSTVAR
+        sta     SVL
+        lda     #>TSTVAR
+        sta     SVH
+        jsr     PUSH                  ; addr = &TSTVAR (on top)
+        XCALL   W_STORE               ; TSTVAR := 99
+        lda     TSTVAR
+        cmp     #99
+        FAILJMP st_t49nf
+        lda     DSPL
+        cmp     SCR1                  ; both cells consumed
+        FAILJMP st_t49nf
+        lda     DSPH
+        cmp     SCR2
+        FAILJMP st_t49nf
+        ; C! ( c addr -- ): one byte stored, two cells consumed
+        lda     DSPL
+        sta     SCR1
+        lda     DSPH
+        sta     SCR2
+        lda     #171
+        jsr     st_pushv              ; c = 171 ($AB, deeper)
+        lda     #<TSTVAR
+        sta     SVL
+        lda     #>TSTVAR
+        sta     SVH
+        jsr     PUSH                  ; addr (on top)
+        XCALL   W_CSTORE              ; TSTVAR low byte := $AB
+        lda     TSTVAR
+        cmp     #171
+        FAILJMP st_t49nf
+        lda     TSTVAR+1              ; high byte untouched
+        FAILJMP st_t49nf
+        lda     DSPL
+        cmp     SCR1
+        FAILJMP st_t49nf
+        lda     DSPH
+        cmp     SCR2
+        FAILJMP st_t49nf
+        ; threaded path: VARIABLE + '!'/@' and 'C!'/'C@'
+        STLINE  TS_49var              ; VARIABLE T49V
+        STLINE  TS_49store            ; 42 T49V !
+        STLINE  TS_49fetch            ; T49V @ -> TOS = 42
+        lda     TOSL
+        cmp     #42
+        FAILJMP st_t49nf
+        lda     TOSH
+        FAILJMP st_t49nf
+        XCALL   W_DROP
+        STLINE  TS_49cstore           ; 171 T49V C!
+        STLINE  TS_49cfetch           ; T49V C@ -> TOS = 171
+        lda     TOSL
+        cmp     #171
+        FAILJMP st_t49nf
+        lda     TOSH
+        FAILJMP st_t49nf
+        XCALL   W_DROP
+        bra     st_t49done
+st_t49nf:
+        jsr     st_fail
+st_t49done:
+
         ; --- report ---
         lda     TESTFAIL
         bne     st_rf            ; failures: tramp below (short branch)
@@ -7014,7 +7108,7 @@ TS_hereallot: .text "HERE 3 ALLOT"
             .byte 0
 TS_defvar:  .text "VARIABLE T28V"
             .byte 0
-TS_varstore: .text "T28V 42 !"
+TS_varstore: .text "42 T28V !"
             .byte 0
 TS_varfetch: .text "T28V @"
             .byte 0
@@ -7040,13 +7134,13 @@ TS_msq:     .text "MS?"
 ; and fail the ordering check.
 TS_t32vars:
             .text "VARIABLE VA32 VARIABLE VB32 VARIABLE ORD32 VARIABLE VC32"
-            .text " VA32 0 ! VB32 0 ! ORD32 0 ! VC32 0 !"
+            .text " 0 VA32 ! 0 VB32 ! 0 ORD32 ! 0 VC32 !"
             .byte 0
 TS_t32ta:
-            .text ": TA32 VA32 @ 1 + VA32 SWAP ! ORD32 1 ! PAUSE ;"
+            .text ": TA32 VA32 @ 1 + VA32 ! 1 ORD32 ! PAUSE ;"
             .byte 0
 TS_t32tb:
-            .text ": TB32 VB32 @ 1 + VB32 SWAP ! ORD32 @ VC32 SWAP ! PAUSE ;"
+            .text ": TB32 VB32 @ 1 + VB32 ! ORD32 @ VC32 ! PAUSE ;"
             .byte 0
 TS_t32ctb:  .text "' TB32 CREATE_TASK"
             .byte 0
@@ -7064,10 +7158,10 @@ TS_t32vb:   .text "VB32 @"
 TS_t32vc:   .text "VC32 @"
             .byte 0
 TS_t33setup:
-            .text "VARIABLE VA33 VA33 0 ! VARIABLE SEM SEM 0 !"
+            .text "VARIABLE VA33 0 VA33 ! VARIABLE SEM 0 SEM !"
             .byte 0
 TS_t33ta:
-            .text ": TA33 VA33 @ 1 + VA33 SWAP ! ;"
+            .text ": TA33 VA33 @ 1 + VA33 ! ;"
             .byte 0
 TS_t33sem:  .text "SEM"
             .byte 0
@@ -7078,7 +7172,7 @@ TS_t33pause:
             .byte 0
 TS_t33va:   .text "VA33 @"
             .byte 0
-TS_t33sig:  .text "SEM 1 !"
+TS_t33sig:  .text "1 SEM !"
             .byte 0
 TS_t34ms:   .text "50 MS"
             .byte 0
@@ -7118,7 +7212,7 @@ TS_t42chreset: .text "0 SND-CH-RESET"
             .byte 0
 TS_t43var:  .text "VARIABLE BG_CNT BG_CNT"
             .byte 0
-TS_t43bg:   .text ": BG43 BEGIN BG_CNT @ 1 + DUP BG_CNT SWAP ! 10 MS BG_CNT @ 3 = UNTIL ;"
+TS_t43bg:   .text ": BG43 BEGIN BG_CNT @ 1 + BG_CNT ! 10 MS BG_CNT @ 3 = UNTIL ;"
             .byte 0
 TS_t43spawn: .text "' BG43 5 SPAWN"
             .byte 0
@@ -7190,6 +7284,18 @@ TS_48L2:   .text "1 2 + ;"
 TS_48run:  .text "T48WORD"
             .byte 0
 
+; T49: ANS store semantics -- threaded '!'/'@' and 'C!'/'C@' lines
+TS_49var:   .text "VARIABLE T49V"
+            .byte 0
+TS_49store: .text "42 T49V !"
+            .byte 0
+TS_49fetch: .text "T49V @"
+            .byte 0
+TS_49cstore: .text "171 T49V C!"
+            .byte 0
+TS_49cfetch: .text "T49V C@"
+            .byte 0
+
 ; editor self-test (T12) line contents, copied into EDLINEBUF
 TS_edAB:    .text "AB"
             .byte 0
@@ -7217,13 +7323,14 @@ T6DEF:
         .byte 0                         ; pad (keep word alignment simple)
 TSTVAR: .word 0
 
-; pre-built DTC definition: TSTVAR:=0; 3 0 DO TSTVAR DUP @ 1+ ! LOOP; TSTVAR @
+; pre-built DTC definition (ANS '!'): TSTVAR:=0; 3 0 DO TSTVAR DUP @ 1+ SWAP !
+; LOOP; TSTVAR @
 T9DEF:
         .byte $20, <DOCOL, >DOCOL    ; CFA: jsr DOCOL
         .word W_LIT
-        .word TSTVAR                ; push &TSTVAR
+        .word 0                      ; x = 0 (value deeper, ANS '!')
         .word W_LIT
-        .word 0
+        .word TSTVAR                ; push &TSTVAR (address on top)
         .word W_STORE                ; TSTVAR := 0
         .word W_LIT
         .word 3                      ; limit
@@ -7238,6 +7345,7 @@ T9LOOP:
         .word W_LIT
         .word 1
         .word W_PLUS                 ; + -> val+1
+        .word W_SWAP                 ; ANS '!': value deeper, addr on top
         .word W_STORE                ; ! -> TSTVAR := val+1
         .word W_LOOP_R
         .word W_BRANCH

@@ -2,7 +2,7 @@
 
 Actual layout of the 64 KB 6502 address space used by `forth/forth.asm`
 (FORTHBOOT.neo), verified against the current build's `forth.lbl` labels.
-Addresses in hex. `[test]` = region touched only during the 48-test boot
+Addresses in hex. `[test]` = region touched only during the 49-test boot
 self-test, which runs only in the CI build (`test.sh`, `-D TESTBOOT=1`) — the
 production build (`run.sh`/`make_hw.sh`, `-D TESTBOOT=0`) skips it; interactive
 mode never goes there either way.
@@ -93,7 +93,7 @@ In interactive mode everything between $23e3 and $BFF0 is effectively one
 growable pool: dictionary up, editor store up, data stack down.
 
 _Figures above are for the production build (`-D TESTBOOT=0`): image 7,139 B,
-`DICT_END` $23e3, banner free 23,581 B — the 48-test self-test is assembled
+`DICT_END` $23e3, banner free 23,581 B — the 49-test self-test is assembled
 OUT of it entirely. The CI build (`-D TESTBOOT=1`) adds the self-test (code,
-helpers, messages, data): 15,233 B, `DICT_END` $4381, free 15,487 B. Exact
+helpers, messages, data): 15,534 B, `DICT_END` $44ae, free 15,186 B. Exact
 image size and free-room figures shift with any code change._
