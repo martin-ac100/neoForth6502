@@ -24,7 +24,7 @@ drawn across the top (`DRAW_LOGO`, a table-driven renderer over the static
     N BYTES FREE -- TYPE WORDS
 
 (N = `$8000 - HERE`, the dictionary's growth room below the editor text
-store — 23,559 bytes at boot), followed by a blank line so the `> ` prompt
+store — 23,522 bytes at boot), followed by a blank line so the `> ` prompt
 starts neatly underneath, and it drops into the interactive loop.
 
 The 51-test boot self-test is CI-only: `test.sh` assembles with
@@ -77,16 +77,18 @@ is still in the source, just not run.
   buffer — no 255-byte limit); it leaves the data stack untouched. The
   self-test builds the list through a 16-bit pointer into `$A000` scratch
   (the old `$0640` `WRDBUF` had an 8-bit index and wrapped past 256 bytes).
-- `'` (tick) parses the next word and pushes its execution token (xt); the xt
-  can be run with `EXEC`-style threading or compared. It reads the **input
-  stream**, so it only works at interpret level — inside a `: … ;` body there
-  is no live line to parse (the error path pushes nothing). To resolve a word
-  while compiling, wrap it in `[ ]`: `[ ' NAME ]` drops to interpret state so
-  `'` parses the live line and pushes the xt, and the compiled tail of the
-  definition consumes it at runtime (e.g. `[ ' BG-DEMO ] 5 SPAWN DROP`).
-  `[` is immediate — at top level it is a skipped no-op; `]` is not, so
-  typing it at top level arms compilation with no definition open until a
-  stray `;` clears `STATE` (user error; ANS leaves it undefined too).
+- `'` (tick) parses the next word and produces its execution token (xt). At
+  top level it **pushes** the xt; inside a `: … ;` definition — reached via
+  the `[ ]` window — it instead **compiles the xt as a literal**, so every
+  execution of the definition pushes a fresh one. `[ ' NAME ] 5 SPAWN DROP`
+  (e.g. inside `: DEMO`) therefore works however often the definition is
+  run; a compile-time push would leave the xt on the stack for exactly one
+  run and a second run would underflow. A bare `'` compiled into a body
+  runs at runtime and parses a stale stream; an unknown name compiles or
+  pushes nothing and marks the debug port. `[` is immediate — at top level
+  it is a skipped no-op; `]` is not, so typing it at top level arms
+  compilation with no definition open until a stray `;` clears `STATE`
+  (user error; ANS leaves it undefined too).
   `HERE` pushes the next free dictionary byte and `ALLOT` advances `DP` by
   that many bytes.
 - `VARIABLE name` defines a word whose code field (`jsr DOVAR`) pushes the
@@ -247,7 +249,7 @@ PAUSE                                  \ let it run
 
 | Region | Use |
 |---|---|
-| `$0800`– | code, then the dictionary (grows up from `DICT_END`, just past the last static header — 23,559 B of room up to `$8000`) |
+| `$0800`– | code, then the dictionary (grows up from `DICT_END`, just past the last static header — 23,522 B of room up to `$8000`) |
 | `$0400` | editor line scratch (`EDLINEBUF`) |
 | `$0500` | text input buffer (`TIB`) |
 | `$0200` | Forth return stack (grows up) |

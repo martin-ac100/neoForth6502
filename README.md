@@ -121,7 +121,7 @@ stripes), and below it the banner:
 
 followed by a blank line, so the `> ` prompt starts neatly underneath
 (N is the dictionary's growth room below the `$8000` editor text store —
-23,559 bytes at boot). The production build (`run.sh`/`make_hw.sh`,
+23,522 bytes at boot). The production build (`run.sh`/`make_hw.sh`,
 `-D TESTBOOT=0`) goes straight from init to this: no self-test at boot.
 The 51-test self-test runs only in the CI build (`test.sh`,
 `-D TESTBOOT=1`); there its report (including the `PASS` banner) goes only
@@ -223,7 +223,7 @@ code-field address (CFA) points at its body, and bodies are threaded code.
 | `$0500`–`$05FF` | text input buffer (TIB) |
 | `$0600`–`$06FF` | file-I/O + editor scratch (save header `HDRBUF`, editor state); `$0640`– free (the old `WRDBUF` is gone — `WORDS` streams, and the test list is built at `$A000` through a 16-bit pointer) |
 | `$0800`– | code, then the static dictionary; `DICT_END` just past the last header |
-| `$0800`+DP↑ | runtime dictionary (`HERE`/`ALLOT`, `VARIABLE`, colon bodies, task TCBs) — grows up to `$8000` (23,559 B of room) |
+| `$0800`+DP↑ | runtime dictionary (`HERE`/`ALLOT`, `VARIABLE`, colon bodies, task TCBs) — grows up to `$8000` (23,522 B of room) |
 | `$8000`– | editor text store (grows up; keep clear of the dictionary) |
 | `$A000` | `WBSDAT` — WORDS_BUILD self-test list (~800 B, test build only) |
 | `$BFF0`↓ | data stack (`DATASTK`, grows down) |
@@ -399,9 +399,10 @@ and `1 256 U<` → 1 — the unsigned compare once had its operands swapped, so
 definition `[ 42 T51V ! ]` must store at **compile** time (the timing-
 distinguishable check — a build without `[` compiles `42 T51V !` into the
 body instead and `T51V @` returns 0), `[ ' T51INC ]` must resolve the tick
-against the live line and `SPAWN` the word (proving `'` works inside a
-definition via `[ ]`), and a top-level `[` must be a no-op around a
-sentinel.
+against the live line and `SPAWN` the word — and the definition must still
+work when run a **second** time (the tick compiles as an xt literal, so
+each execution pushes a fresh one; a compile-time push would underflow on
+the second run), and a top-level `[` must be a no-op around a sentinel.
 
 Hard-won lessons are encoded in the test suite itself:
 

@@ -12,7 +12,7 @@ mode never goes there either way.
 ║Neo6502 — 6502 soft-core address space (64 KB cpuMemory)                        ║
 ╠════════════════════════════════════════════════════════════════════════════════╣
 ║$0000-$000F  ZP hot vars: TOS, DSP, SV, RSP, BASE, STATE, WL/IP, HPTR           ║
-║$0010-$001F  ZP: DP0 stash, WBPT/WBCNT (WORDS_BUILD), T43/T51 stashes    [test] ║
+║$0010-$001F  ZP: DP0 stash, WBPT/WBCNT, T43/T51 stashes, COMPFLG         [test] ║
 ║$0020-$0021  ZP: SCRPT scratch pointer                                          ║
 ║$0022-$002C  ZP: scheduler (FIRST_TASK, CUR_TASK, TMP_TASK, NOW, FWAKE)         ║
 ║$0030-$003D  ZP: TIBPTR, INOFF, CNT, SGN, DIG, IDX, SCR1-6, FIX                 ║
@@ -36,18 +36,18 @@ mode never goes there either way.
 ║$0500-$05FF  TIBBASE (terminal input buffer)                                    ║
 ║$0600-$06FF  HDRBUF, FMODE/FERR, EDLCNT/EDLINENO/EDLEN/EDFOUND/EDCNT            ║
 ║$0700-$07FF  free                                                               ║
-╠═══════════════════ FORTH IMAGE  ($0800-$23F8)  —  7,161 B ═════════════════════╣
+╠═══════════════════ FORTH IMAGE  ($0800-$241D)  —  7,198 B ═════════════════════╣
 ║$0800        entry — FORTHBOOT.neo image starts                                 ║
 ║              code: interpreter, primitives, editor, scheduler,                 ║
 ║              kernel-API wrappers (CI build adds the self-test)                 ║
-║$2048        RDLDEF                                                             ║
-║$2063        SPAWNDEF                                                           ║
-║$2078-$210A  LOGO_DATA (147 B logo bytecode table)                              ║
-║$210B-$2176  MAIN_TCB (108 B boot-task control block)                           ║
-║$2177-$23F8  static dictionary → LAST_WORD (H_RBRACK $23F3)                     ║
-║$23F9        DICT_END = image end                                               ║
+║$206D        RDLDEF                                                             ║
+║$2088        SPAWNDEF                                                           ║
+║$209D-$212F  LOGO_DATA (147 B logo bytecode table)                              ║
+║$2130-$219B  MAIN_TCB (108 B boot-task control block)                           ║
+║$219C-$241D  static dictionary → LAST_WORD (H_RBRACK $2418)                     ║
+║$241E        DICT_END = image end                                               ║
 ╠════════════════════════════════════════════════════════════════════════════════╣
-║$23F9-$7FFF  FREE dictionary growth room — 23,559 B  <-- banner N               ║
+║$241E-$7FFF  FREE dictionary growth room — 23,522 B  <-- banner N               ║
 ║              (LOAD refuses DP >= $8000)                                        ║
 ║$8000-...    EDTXTBASE: editor text store, [len][chars...] lines, UP            ║
 ║$A000-~$A320 WBSDAT: WORDS_BUILD list (~800 B)                     [test]       ║
@@ -81,19 +81,19 @@ invisible to `API_ERROR` yet obvious in a framebuffer read.
 
 ## Growth directions at a glance
 
-- Dictionary: grows **up** from `DICT_END` ($23f9) toward the editor store —
-  23,559 B of room up to `EDTXTBASE` ($8000); `LOAD` refuses DP >= $8000.
+- Dictionary: grows **up** from `DICT_END` ($241e) toward the editor store —
+  23,522 B of room up to `EDTXTBASE` ($8000); `LOAD` refuses DP >= $8000.
 - Editor text store: starts at `EDTXTBASE` ($8000), grows **up**.
 - `WBSDAT` (WORDS_BUILD scratch list, self-test only): from $A000 up.
 - Data stack: top at `DATASTK` ($BFF0), grows **down**.
 - Forth return stack: base at `RETBASE` ($0200), grows **up** (256 B).
 - 6502 hardware stack: SP starts at $FF, grows **down** through $0100-$01FF.
 
-In interactive mode everything between $23f9 and $BFF0 is effectively one
+In interactive mode everything between $241e and $BFF0 is effectively one
 growable pool: dictionary up, editor store up, data stack down.
 
-_Figures above are for the production build (`-D TESTBOOT=0`): image 7,161 B,
-`DICT_END` $23f9, banner free 23,559 B — the 51-test self-test is assembled
+_Figures above are for the production build (`-D TESTBOOT=0`): image 7,198 B,
+`DICT_END` $241e, banner free 23,522 B — the 51-test self-test is assembled
 OUT of it entirely. The CI build (`-D TESTBOOT=1`) adds the self-test (code,
-helpers, messages, data): 16,388 B, `DICT_END` $4804, free 14,332 B. Exact
+helpers, messages, data): 16,500 B, `DICT_END` $4874, free 14,220 B. Exact
 image size and free-room figures shift with any code change._

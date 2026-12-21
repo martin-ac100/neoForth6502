@@ -110,10 +110,18 @@ WBPTL   = $012                         ; WORDS_BUILD: 16-bit write pointer
 WBPTH   = $013                         ; (destination WBSDAT)
 WBCNTL  = $014                         ; WORDS_BUILD: 16-bit length of the
 WBCNTH  = $015                         ; built " NAME1 NAME2 ..." list
-T43A    = $016                         ; T43: &BG_CNT stash ($16-$1F free)
+T43A    = $016                         ; T43: &BG_CNT stash ($16/$17)
 T43B    = $018                         ; T43: safety-cap counter ($18/$19)
 T51A    = $01A                         ; T51: &T51CNT stash for the poll
 T51B    = $01C                         ; T51: safety-cap counter ($1C/$1D)
+COMPFLG = $01E                         ; 1 while a colon definition is open:
+                                       ; set by W_COLON, cleared by W_SEMI and
+                                       ; by the INCLUDE truncation rollback.
+                                       ; Lets ' tell "inside a definition"
+                                       ; from top level: [ ' NAME ] compiles
+                                       ; the xt as a literal (repeatable)
+                                       ; instead of pushing it once at compile
+                                       ; time. $1E/$1F: last free ZP pair.
 T49BPL  = $0B0                         ; T49: DSP baseline stash for the
 T49BPH  = $0B1                         ; native PRIO!/SEM! checks. $B0/$B1
                                        ; are free; SCR1/SCR2 cannot hold the
@@ -458,6 +466,7 @@ FORTH_INIT:
         sta     BASE
         lda     #0
         sta     STATE
+        stz     COMPFLG
         lda     #<TIBBASE
         sta     TIBPTR
         sta     TIBLO
@@ -1882,12 +1891,19 @@ W_MSQ:
         jsr     PUSH
         jmp     NEXT
 
-; ' ( -- xt ): parse the next word and push its execution token.
-; Interpret level only: it parses the INPUT STREAM, and inside a
-; compiled definition there is none (the error path pushes nothing
-; and marks the debug port). To resolve a word while compiling,
-; use [ ' NAME ] -- [ drops to interpret state so ' parses the
-; live line and pushes the xt, ] resumes compilation.
+; ' ( -- xt ): parse the next word and produce its execution token.
+; It parses the INPUT STREAM, so at top level (COMPFLG = 0) it pushes
+; the xt as usual. Inside a colon definition -- reached via the [ ]
+; window, which drops STATE to 0 so ' executes -- COMPFLG is still 1,
+; so ' COMPILES [W_LIT][xt] into the definition body instead: every
+; execution of the definition then pushes a fresh xt, which makes the
+; [ ' NAME ] idiom repeatable. (Pushing at compile time would leave
+; the xt on the data stack for exactly one run -- a second run of the
+; definition would underflow and spawn a task on a garbage xt.) A
+; bare ' compiled into a body runs at runtime with COMPFLG = 0 and
+; parses a stale stream: unchanged legacy behaviour. The error path
+; (no name / unknown word) compiles or pushes nothing and marks the
+; debug port.
 W_TICK:
         jsr     WORD
         lda     NAMBUF
@@ -1899,6 +1915,24 @@ W_TICK:
         sta     SVL
         lda     FCDH
         sta     SVH
+        lda     COMPFLG
+        beq     wt_push                   ; top level: push the xt
+        ; inside a definition: compile [W_LIT][xt] -- same shape as
+        ; EXEC_LINE's number-compile path. SV keeps the xt across the
+        ; first COMPILE_WORD (which clobbers only SCR1/SCR2,
+        ; SCRPTL/SCRPTH and Y).
+        lda     #<W_LIT
+        sta     SCR1
+        lda     #>W_LIT
+        sta     SCR2
+        jsr     COMPILE_WORD
+        lda     SVL
+        sta     SCR1
+        lda     SVH
+        sta     SCR2
+        jsr     COMPILE_WORD
+        jmp     NEXT
+wt_push:
         jsr     PUSH
         jmp     NEXT
 wt_nf:
@@ -2741,7 +2775,7 @@ W_DO_R:
         jsr     RSPUSH            ; push index (top)
         jmp     NEXT
 
-; W_SEMI ( ; ): compile [W_EXIT], STATE := 0.
+; W_SEMI ( ; ): compile [W_EXIT], STATE := 0, COMPFLG := 0.
 W_SEMI:
         lda     #<W_EXIT
         sta     SCR1
@@ -2750,6 +2784,7 @@ W_SEMI:
         jsr     COMPILE_WORD
         lda     #0
         sta     STATE
+        stz     COMPFLG                   ; no definition open any more
         rts
 
 ;***************************************************************
@@ -2758,8 +2793,10 @@ W_SEMI:
 ; ends below); at interpret level the immediate-skip in EXEC_LINE
 ; makes it a harmless no-op (STATE is already 0 there). Lets a
 ; definition interpret part of its own line -- e.g. [ ' NAME ]
-; resolves NAME against the live input stream and pushes its xt,
-; which the compiled tail of the definition consumes at runtime.
+; resolves NAME against the live input stream; COMPFLG is still 1
+; inside the definition, so ' compiles the xt as a literal and
+; every execution of the definition pushes a fresh one (repeatable)
+; for the compiled tail to consume.
 ;***************************************************************
 W_LBRACK:
         lda     #0
@@ -2770,10 +2807,11 @@ W_LBRACK:
 ; W_RBRACK ( ] ): resume compile state (STATE := 1). NON-immediate
 ; and threaded-style (ends jmp NEXT): after [ it is interpreted
 ; (STATE = 0), so EXEC_XT runs it and the thread must continue on
-; to W_RETURN. Accepted rough edge: typing ] at top level sets
-; STATE = 1 with no definition open -- the next word compiles as
-; dictionary garbage until a stray ';' clears STATE (ANS leaves ]
-; at top level undefined too).
+; to W_RETURN. COMPFLG is untouched by [ and ] -- it tracks the
+; open definition, not the compile state. Accepted rough edge:
+; typing ] at top level sets STATE = 1 with no definition open --
+; the next word compiles as dictionary garbage until a stray ';'
+; clears STATE (ANS leaves ] at top level undefined too).
 ;***************************************************************
 W_RBRACK:
         lda     #1
@@ -2873,7 +2911,8 @@ wc_dp1:
         sta     LASTH
         lda     #1
         sta     STATE
-        jmp     NEXT
+        sta     COMPFLG                   ; a definition is open: ' compiles
+        jmp     NEXT                      ; xt literals inside it, not pushes
 
 ;***************************************************************
 ; PROMPT: print the input prompt. The cooperative READ_LINE (RDLDEF)
@@ -3413,6 +3452,8 @@ incl_trunc:
         lda     INCLSH
         sta     LASTH
         stz     STATE
+        stz     COMPFLG                   ; the rolled-back definition is
+                                          ; no longer open
         ldy     #0
         lda     #'?'
         jsr     WriteCharacter            ; console: ?E marker
@@ -6812,10 +6853,14 @@ st_t50done:
         ; Part A proves the switch by timing: [ 42 T51V ! ] must store
         ; at COMPILE time (a build without [ ] compiles 42 T51V !
         ; instead and T51V stays 0, so the fetch fails). Part B proves
-        ; ' resolves inside [ ]: the xt is pushed at compile time, the
-        ; compiled 5 SPAWN DROP tail launches T51INC (T51CNT := 1) and
-        ; MAIN polls it with the T43 safety-cap shape (T51B, cap 2048).
-        ; Part C pins top-level [ as a no-op around a sentinel. ---
+        ; ' resolves inside [ ] AND is repeatable: the tick compiles
+        ; as [W_LIT][xt], the 5 SPAWN DROP tail launches T51INC
+        ; (T51CNT := 1), then T51FN2 runs a SECOND time (T51CNT := 2)
+        ; -- a compile-time push would leave the stack empty for the
+        ; second run and SPAWN would underflow onto a garbage xt.
+        ; Each run is polled with the T43 safety-cap shape (T51B,
+        ; cap 2048). Part C pins top-level [ as a no-op around a
+        ; sentinel. ---
         lda     #51
         sta     CURTEST
         STLINE  TS_51var              ; VARIABLE T51V (cell := 0)
@@ -6837,8 +6882,9 @@ st_t50done:
         stz     T51B                  ; safety counter = 0
         stz     T51B+1
         STLINE  TS_51def2             ; : T51FN2 [ ' T51INC ] 5 SPAWN DROP ;
-        STLINE  TS_51run2             ; T51FN2: consumes the compile-time
-        st_t51loop:                   ; xt, spawns T51INC, drops task_addr
+        STLINE  TS_51run2             ; T51FN2 run #1: the [W_LIT][xt]
+        st_t51loop:                   ; literal in its body pushes the xt,
+                                      ; SPAWN eats [xt 5], DROP the task
         XCALL   W_KEYQ                ; KEY? -> c (headless: always 0)
         XCALL   W_DROP                ; drop c
         XCALL   W_PAUSE               ; yield; T51INC runs & halts
@@ -6852,9 +6898,31 @@ st_t50done:
 st_t51chk:
         lda     T51B+1
         cmp     #8
-        bcs     st_t51fail            ; > 2048 iterations: T51INC stuck
-        bra     st_t51loop
+        bcc     st_t51loop               ; under cap: keep polling
+        jmp     st_t51fail               ; > 2048 iterations: T51INC stuck
 st_t51fin:
+        stz     T51B                  ; run #2: fresh safety counter
+        stz     T51B+1
+        STLINE  TS_51run2             ; run T51FN2 AGAIN -- the xt literal
+        st_t51loop2:                 ; pushes a fresh one per execution,
+                                      ; so this must work too (a compile-
+                                      ; time push would underflow here)
+        XCALL   W_KEYQ
+        XCALL   W_DROP
+        XCALL   W_PAUSE               ; yield; T51INC runs & halts
+        ldy     #0
+        lda     (T51A),Y              ; T51CNT
+        cmp     #2
+        beq     st_t51fin2
+        inc     T51B
+        bne     st_t51chk2
+        inc     T51B+1
+st_t51chk2:
+        lda     T51B+1
+        cmp     #8
+        bcc     st_t51loop2              ; under cap: keep polling
+        jmp     st_t51fail               ; > 2048 iterations: run #2 stuck
+st_t51fin2:
         lda     #77                   ; sentinel below the exchange
         sta     SVL
         lda     #0
