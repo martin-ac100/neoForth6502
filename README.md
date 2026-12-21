@@ -14,7 +14,7 @@ editor text store), and the REPL prompt.*
 
 Everything lives in a single source file — `forth/forth.asm` (~6,400 lines):
 dictionary, compiler, interpreter, screen-editor integration, file I/O,
-graphics/sprite/sound primitives, cooperative multitasking, and a 47-test
+graphics/sprite/sound primitives, cooperative multitasking, and a 48-test
 headless boot self-test (CI build only — see *Self-test*).
 
 ## Repository layout
@@ -39,7 +39,7 @@ cd forth
 ./make_hw.sh  # real hardware: wrap the image for the Neo6502/Neo6502PC
 ```
 
-`test.sh` assembles with `-D TESTBOOT=1` (the 47-test boot self-test is
+`test.sh` assembles with `-D TESTBOOT=1` (the 48-test boot self-test is
 compiled in and run) and symbols (`--labels forth.lbl --vice-labels
 --map forth.map`), boots the image cold at `$0800` with dummy SDL drivers and
 a fresh temporary storage directory, and requires exit code 124 (the machine
@@ -123,11 +123,11 @@ followed by a blank line, so the `> ` prompt starts neatly underneath
 (N is the dictionary's growth room below the `$8000` editor text store —
 24,071 bytes at boot). The production build (`run.sh`/`make_hw.sh`,
 `-D TESTBOOT=0`) goes straight from init to this: no self-test at boot.
-The 47-test self-test runs only in the CI build (`test.sh`,
+The 48-test self-test runs only in the CI build (`test.sh`,
 `-D TESTBOOT=1`); there its report (including the `PASS` banner) goes only
 to the kernel debug port — the serial line on hardware, stderr in the
 emulator — never to the video console, and the banner's second line gains
-a `47/47 TESTS OK -- ` prefix. In the test build, if the self-test fails,
+a `48/48 TESTS OK -- ` prefix. In the test build, if the self-test fails,
 the console shows `FORTH SELF-TEST: FAIL` instead of the logo and the
 machine halts, so a missing logo is itself the failure signal. (The
 emulator also prints its own file/editor traces — `FIS*`/`ED:` lines — to
@@ -143,7 +143,7 @@ entry ($0800):  sei / cld / SP = $FF
            →  TESTBOOT?      CI build (-D TESTBOOT=1) only — the
            │                 production build (-D TESTBOOT=0) skips
            │                 straight to the video startup:
-           │                 SELF_TEST — 47 tests, results on the
+           │                 SELF_TEST — 48 tests, results on the
            │                 debug port; on PASS DP/LAST and
            │                 FIRST_TASK/CUR_TASK are reset to boot
            │                 state so the REPL starts clean; on FAIL:
@@ -154,7 +154,7 @@ entry ($0800):  sei / cld / SP = $FF
                        bytecode table), then the banner:
                        "NEO6502 FORTH ..." / "N BYTES FREE -- TYPE
                        WORDS" (N = $8000 - HERE; the TESTBOOT build
-                       prefixes "47/47 TESTS OK -- ")
+                       prefixes "48/48 TESTS OK -- ")
                        → main_loop (PROMPT / READ_LINE / EXEC_LINE)
 ```
 
@@ -304,11 +304,18 @@ host supplies the text store through the group-13 callback FSM
 (`INITIALISE` reports the line count, `GETLINE`/`PUTLINE` move
 `[len][chars]` lines through `EDLINEBUF`, `INSERTLINE`/`DELETELINE` adjust
 the store via the 16-bit block movers `ED_MOVEUP`/`ED_MOVDN`, `GETKEY`
-supplies keys, exit callback 0 on ESC). The kernel handles the cursor,
-insertion and deletion UI; on **ESC the edited lines are interpreted in
-order**, so multi-line `: … ;` definitions work across editor lines. The
-FSM cannot be driven headlessly (the emulator injects no keys), so the
-self-test covers the handshake and the store operations directly.
+supplies keys). The kernel handles the cursor, insertion and deletion UI.
+**SHIFT+ENTER runs the buffer**: `ED_GETKEY` reads the key (group 2, fn 1),
+and on `CC_ENTER` it queries the modifier byte (group 1, fn 2 — the kernel
+samples modifiers at key-down, and both API calls run in the same frame,
+long before key-up clears them); if SHIFT is held it hands the editor
+`CC_ESC` instead, which makes the editor commit the current line, clear the
+screen and return exit callback 0 — the edited lines are then interpreted in
+order, so multi-line `: … ;` definitions work across editor lines and you
+land back at the `>` prompt. (Plain ESC quits the emulator itself — that is
+the emulator's default key handling, not the editor's.) The FSM cannot be
+driven headlessly (the emulator injects no keys), so the self-test covers
+the handshake, the store operations and `ED_RUN` (T48) directly.
 
 ### File I/O and console (kernel API group 3 / console)
 
@@ -337,7 +344,7 @@ self-test covers the handshake and the store operations directly.
 
 ## Self-test
 
-The 47 tests run at boot **only in the CI build** (`test.sh`,
+The 48 tests run at boot **only in the CI build** (`test.sh`,
 `-D TESTBOOT=1`); the production build (`run.sh`/`make_hw.sh`,
 `-D TESTBOOT=0`) skips them and boots straight to the REPL. In the test
 build they run headlessly and report on the debug port
@@ -374,7 +381,11 @@ continues — the nested call must not clobber the outer include's saved
 thread/DP pointers), and a 260-char over-long line (`?E`, skipped
 without running). A second fixture that ends mid-definition proves a
 truncated file rolls the whole dictionary back (`HERE` unchanged,
-`STATE` cleared, the half-built word no longer resolves).
+`STATE` cleared, the half-built word no longer resolves). T48 drives
+`ED_RUN` directly with a three-line editor store (a two-line `: … ;`
+definition plus a blank line): it must clear `STATE` on entry, skip the
+blank, and leave the compiled word resolvable and runnable (`1 2 +` →
+3) — the "SHIFT+ENTER runs the buffer" path minus the live keys.
 
 Hard-won lessons are encoded in the test suite itself:
 

@@ -24,14 +24,14 @@ drawn across the top (`DRAW_LOGO`, a table-driven renderer over the static
     N BYTES FREE -- TYPE WORDS
 
 (N = `$8000 - HERE`, the dictionary's growth room below the editor text
-store — 23,626 bytes at boot), followed by a blank line so the `> ` prompt
+store — 23,581 bytes at boot), followed by a blank line so the `> ` prompt
 starts neatly underneath, and it drops into the interactive loop.
 
-The 47-test boot self-test is CI-only: `test.sh` assembles with
+The 48-test boot self-test is CI-only: `test.sh` assembles with
 `-D TESTBOOT=1` and runs it at boot (reported on the debug port, i.e. the
 emulator's stderr — `FORTH SELF-TEST: PASS`); on PASS the dictionary
 (`DP`/`LAST`) and the scheduler (`FIRST_TASK`/`CUR_TASK`) are reset to boot
-state, and the banner's second line gains a `47/47 TESTS OK -- ` prefix.
+state, and the banner's second line gains a `48/48 TESTS OK -- ` prefix.
 On FAIL the console shows `FORTH SELF-TEST: FAIL` instead and the machine
 halts (the debug-port report is the only place the failing test numbers
 appear). The production build omits the self-test entirely — the test code
@@ -65,9 +65,12 @@ is still in the source, just not run.
   cannot nest and shares the TIB with the caller: words left after
   `INCLUDE` on the same console line are dropped.
 - `EDIT` opens the system screen editor (API group 13) on a fresh buffer with
-  one empty line; type Forth source into it and **press ESC to exit — the
-  edited lines are then interpreted** (multi-line `: ... ;` definitions work
-  across editor lines). The editor handles the cursor, insertion and deletion;
+  one empty line; type Forth source into it and **press SHIFT+ENTER to run
+  it — the editor closes and the edited lines are interpreted** (multi-line
+  `: ... ;` definitions work across editor lines), landing back at the `>`
+  prompt. (`ED_GETKEY` spots SHIFT on the ENTER key via the kernel's
+  modifier byte and hands the editor its exit code; plain ESC quits the
+  emulator itself.) The editor handles the cursor, insertion and deletion;
   this host only supplies the text store via the group-13 callbacks.
 - `WORDS` prints every dictionary name, newest first, space-separated,
   streaming straight to the console with `WriteCharacter` (no intermediate
@@ -235,7 +238,7 @@ FLAG 0 ! ' TICK 5 SPAWN DROP   \ create, set priority 5, add, run
 
 | Region | Use |
 |---|---|
-| `$0800`– | code, then the dictionary (grows up from `DICT_END`, just past the last static header — 23,626 B of room up to `$8000`) |
+| `$0800`– | code, then the dictionary (grows up from `DICT_END`, just past the last static header — 23,581 B of room up to `$8000`) |
 | `$0400` | editor line scratch (`EDLINEBUF`) |
 | `$0500` | text input buffer (`TIB`) |
 | `$0200` | Forth return stack (grows up) |
@@ -317,10 +320,11 @@ threaded code — no interpreted dispatch loop, no tagged triples:
   region the runtime dictionary grows up through. It is *not* at the spec's
   `$0700`: historically `WORDS`' `WRDBUF` at `$0640` grew into that region
   (that buffer is gone — `WORDS` streams now — but `MAIN_TCB` stays put).
-- `test.sh` assembles with `-D TESTBOOT=1` (the 47-test boot self-test),
+- `test.sh` assembles with `-D TESTBOOT=1` (the 48-test boot self-test),
   runs with `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy` and a
   timeout; exit 124 (still running at timeout) + the PASS banner means success.
   `run.sh`/`make_hw.sh` build with `-D TESTBOOT=0` and skip the self-test.
 - The editor FSM cannot be driven headlessly (the emulator injects no keys),
-  so the self-test covers the group-13 handshake (T11) and the text-store
-  operations directly (T12); interactive behaviour needs `./run.sh`.
+  so the self-test covers the group-13 handshake (T11), the text-store
+  operations (T12) and `ED_RUN` itself (T48); the SHIFT+ENTER run gesture
+  needs `./run.sh` (its key translation is plain code, verified by hand).

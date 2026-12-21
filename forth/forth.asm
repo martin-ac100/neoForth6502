@@ -18,11 +18,11 @@
 ;
 ; Build & test (from the forth/ directory):
 ;   ./run.sh     assemble + run in the emulator (window)
-;   ./test.sh    headless CI build: -D TESTBOOT=1, runs the 47-test
+;   ./test.sh    headless CI build: -D TESTBOOT=1, runs the 48-test
 ;                boot self-test (debug port -> stderr)
 ;   ./make_hw.sh real-hardware image (FORTHBOOT.neo)
 ; TESTBOOT selects the boot path: =1 (CI) assembles in and runs the
-; 47-test boot self-test; =0 (production: run.sh, make_hw.sh) assembles
+; 48-test boot self-test; =0 (production: run.sh, make_hw.sh) assembles
 ; the self-test -- code, helpers, messages and data -- OUT entirely and
 ; boots straight to logo + banner + REPL. 64tass has no "is-defined"
 ; test, so TESTBOOT must always be passed with -D (a bare
@@ -281,6 +281,14 @@ FN_CON_KEY    = $01                         ; 2,1 non-blocking read key
 FN_CON_CLR    = $0C                         ; 2,12 clear screen (graphics + console)
 FN_CON_POS    = $07                         ; 2,7 set cursor position (x,y chars)
 FN_CON_FB     = $0F                         ; 2,15 set fore/back colour
+FN_SYS_KEYMOD = $02                         ; 1,2 key state + modifiers byte
+
+; Kernel control codes and the modifier mask, used by ED_GETKEY's
+; SHIFT+ENTER -> CC_ESC translation (kbdcodes.h: KEY_SHIFT is
+; LSHIFT|RSHIFT = $02|$20; the kernel samples modifiers at key-down).
+CC_ENTER      = $0D                         ; CONTROL('M'): ENTER
+CC_ESC        = $1B                         ; CONTROL('[']: ESCAPE
+KEY_SHIFT     = $22                         ; LSHIFT|RSHIFT modifier mask
 
 ;---------------------------------------------------------------;
 ; Graphics API (group 5). Coordinates are 16-bit little-endian in ;
@@ -373,7 +381,7 @@ entry:
 .endif
         jsr     FORTH_INIT
 .if TESTBOOT
-        ; CI build (-D TESTBOOT=1): run the 47-test boot self-test.
+        ; CI build (-D TESTBOOT=1): run the 48-test boot self-test.
         ; On PASS, st_pp_done wipes the console, draws the logo band
         ; and prints the banner; a FAIL halts at boot_fail.
         lda     #'2'
@@ -934,8 +942,8 @@ pdec_ploop:
 ; BANNER: startup message on the video console, printed by STARTUP_VIDEO
 ; right after the logo and the cursor park:
 ;   NEO6502 FORTH  (65C02 DTC + MULTITASKING)
-;   [47/47 TESTS OK -- ]N BYTES FREE -- TYPE WORDS
-;   (the "47/47 TESTS OK -- " prefix appears only in the CI build,
+;   [48/48 TESTS OK -- ]N BYTES FREE -- TYPE WORDS
+;   (the "48/48 TESTS OK -- " prefix appears only in the CI build,
 ;   -D TESTBOOT=1; the blank line lets the > prompt start neatly)
 ; N = EDTXTBASE - DP: the runtime dictionary's growth room below the
 ; $8000 editor text store (LOAD enforces the same bound).
@@ -952,7 +960,7 @@ bn_c1:
         jsr     WriteCharacter
         ldx     #0
 .if TESTBOOT
-bn_l2:                            ; "47/47 TESTS OK -- " prefix (CI only)
+bn_l2:                            ; "48/48 TESTS OK -- " prefix (CI only)
         lda     BNR2_MSG,X
         beq     bn_num
         jsr     WriteCharacter
@@ -990,15 +998,18 @@ BNR1_MSG:
         .byte 0
 .if TESTBOOT
 BNR2_MSG:
-        .text "47/47 TESTS OK -- "
+        .text "48/48 TESTS OK -- "
         .byte 0
 .endif
 BNR3_MSG:
         .text " BYTES FREE -- TYPE WORDS"
         .byte 0
 EDSTATBUF:
-        .text "FORTH EDITOR -- ESC RUNS"
-        .byte 0
+        .byte 32                          ; [len][chars]: the kernel's
+        .text "FORTH EDITOR -- SHIFT+ENTER RUNS"
+                                         ; status bar reads cpuMemory[buf]
+                                         ; as the length (was missing: it
+                                         ; read 'F' = 70 as the length)
 
 ;***************************************************************
 ; Numeric: UDMOD, number output, base control
@@ -3481,8 +3492,26 @@ ED_GETKEY:                                ; entry 3: supply a keystroke
         sta     API_FUNCTION             ; (non-blocking; 0 when none)
         lda     #GRP_CONSOLE
         sta     API_COMMAND
+        jsr     WaitMessage              ; key already lands in param 0
+        lda     API_PARAMS+0
+        cmp     #CC_ENTER                ; SHIFT+ENTER = run the buffer:
+        bne     egk_done                 ; hand every other key (and 0 =
+                                         ; no key yet) through untouched
+        lda     #FN_SYS_KEYMOD           ; 1,2: modifiers. FUNCTION and
+        sta     API_FUNCTION             ; PARAMS go in BEFORE the
+        lda     #0                       ; COMMAND write (the emulator
+        sta     API_PARAMS+0             ; dispatches on it); key code 0
+        lda     #GRP_SYSTEM              ; = don't care, we only want
+        sta     API_COMMAND              ; the modifiers byte
         jsr     WaitMessage
-        rts                              ; key already lands in param 0
+        lda     API_PARAMS+1             ; the kernel sampled the mods at
+        and     #KEY_SHIFT               ; key-down; both calls run in
+        beq     egk_done                 ; the same frame, long before
+        lda     #CC_ESC                  ; key-up clears them -- a quick
+        sta     API_PARAMS+0             ; tap is safe. CC_ESC makes the
+egk_done:                                ; editor commit the line, clear
+        rts                              ; the screen, return EX_EXIT ->
+                                         ; ed_exit runs the whole buffer
 
 ED_PUTLINE:                               ; entry 4: line N was edited
         lda     API_PARAMS+1
@@ -6465,6 +6494,60 @@ st_t47nf:
         jsr     st_fail
 st_t47done:
 
+        ; --- T48: ED_RUN interprets the editor text store ---
+        ; SHIFT+ENTER in EDIT makes the kernel editor return EX_EXIT,
+        ; and ed_exit runs every stored line through ED_RUN (the editor
+        ; FSM itself needs live keys, so drive ED_RUN directly here).
+        ; Fixture: a two-line definition ": T48WORD" / "1 2 + ;" plus
+        ; a blank line (must be skipped). ED_RUN must clear STATE on
+        ; entry, and the compiled word must resolve and run.
+        lda     #48
+        sta     CURTEST
+        lda     #1                      ; ED_RUN must clear compile mode
+        sta     STATE                   ; even when entered in it
+        lda     #3                      ; three lines in the store
+        sta     EDLCNT
+        lda     #0                      ; 16-bit count: high byte = 0
+        sta     EDLCNT+1
+        lda     #<EDTXTBASE+19          ; 1+9+1+7+1 bytes of store
+        sta     EDTXTEND
+        lda     #>EDTXTBASE+19
+        sta     EDTXTEND+1
+        lda     #9                      ; line 1: ": T48WORD"
+        sta     EDTXTBASE+0
+        ldx     #0
+t48_l1:
+        lda     TS_48L1,X
+        sta     EDTXTBASE+1,X
+        inx
+        cpx     #9
+        bne     t48_l1
+        lda     #7                      ; line 2: "1 2 + ;"
+        sta     EDTXTBASE+10
+        ldx     #0
+t48_l2:
+        lda     TS_48L2,X
+        sta     EDTXTBASE+11,X
+        inx
+        cpx     #7
+        bne     t48_l2
+        lda     #0                      ; line 3: blank (skipped)
+        sta     EDTXTBASE+18
+        jsr     ED_RUN                  ; interpret the whole store
+        lda     STATE                   ; the ";" closed the definition:
+        bne     st_t48nf                ; back in interpret mode
+        STLINE  TS_48run                ; "T48WORD" resolves and runs:
+        lda     TOSL                    ; 1 2 + leaves 3 on the stack
+        cmp     #3
+        FAILJMP st_t48nf
+        lda     TOSH
+        bne     st_t48nf
+        XCALL   W_DROP
+        bra     st_t48done
+st_t48nf:
+        jsr     st_fail
+st_t48done:
+
         ; --- report ---
         lda     TESTFAIL
         bne     st_rf            ; failures: tramp below (short branch)
@@ -7098,6 +7181,14 @@ TS_47btext:
             .text ": INC47D 1 2 +"        ; no ";" -- file ends mid-definition
             .byte $0A
 TS_47blen = *-TS_47btext
+
+; T48: editor text-store fixture -- a two-line definition plus a blank
+; line, copied byte-for-byte into EDTXTBASE; TS_48run checks the
+; compiled word resolves afterwards (STLINE needs its NUL).
+TS_48L1:   .text ": T48WORD"
+TS_48L2:   .text "1 2 + ;"
+TS_48run:  .text "T48WORD"
+            .byte 0
 
 ; editor self-test (T12) line contents, copied into EDLINEBUF
 TS_edAB:    .text "AB"

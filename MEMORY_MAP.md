@@ -2,7 +2,7 @@
 
 Actual layout of the 64 KB 6502 address space used by `forth/forth.asm`
 (FORTHBOOT.neo), verified against the current build's `forth.lbl` labels.
-Addresses in hex. `[test]` = region touched only during the 47-test boot
+Addresses in hex. `[test]` = region touched only during the 48-test boot
 self-test, which runs only in the CI build (`test.sh`, `-D TESTBOOT=1`) — the
 production build (`run.sh`/`make_hw.sh`, `-D TESTBOOT=0`) skips it; interactive
 mode never goes there either way.
@@ -36,18 +36,18 @@ mode never goes there either way.
 ║$0500-$05FF  TIBBASE (terminal input buffer)                                    ║
 ║$0600-$06FF  HDRBUF, FMODE/FERR, EDLCNT/EDLINENO/EDLEN/EDFOUND/EDCNT            ║
 ║$0700-$07FF  free                                                               ║
-╠═══════════════════ FORTH IMAGE  ($0800-$23B5)  —  7,094 B ═════════════════════╣
+╠═══════════════════ FORTH IMAGE  ($0800-$23E2)  —  7,139 B ═════════════════════╣
 ║$0800        entry — FORTHBOOT.neo image starts                                 ║
 ║              code: interpreter, primitives, editor, scheduler,                 ║
 ║              kernel-API wrappers (CI build adds the self-test)                 ║
-║$200F        RDLDEF                                                             ║
-║$202A        SPAWNDEF                                                           ║
-║$2041-$20D3  LOGO_DATA (147 B logo bytecode table)                              ║
-║$20D4-$213F  MAIN_TCB (108 B boot-task control block)                           ║
-║$2140-$23AB  static dictionary continues → LAST_WORD (H_SPAWN $23AC)            ║
-║$23B6        DICT_END = image end                                               ║
+║$203C        RDLDEF                                                             ║
+║$2057        SPAWNDEF                                                           ║
+║$206E-$2100  LOGO_DATA (147 B logo bytecode table)                              ║
+║$2101-$216C  MAIN_TCB (108 B boot-task control block)                           ║
+║$216D-$23D8  static dictionary continues → LAST_WORD (H_SPAWN $23D9)            ║
+║$23E3        DICT_END = image end                                               ║
 ╠════════════════════════════════════════════════════════════════════════════════╣
-║$23B6-$7FFF  FREE dictionary growth room — 23,626 B  <-- banner N               ║
+║$23E3-$7FFF  FREE dictionary growth room — 23,581 B  <-- banner N               ║
 ║              (LOAD refuses DP >= $8000)                                        ║
 ║$8000-...    EDTXTBASE: editor text store, [len][chars...] lines, UP            ║
 ║$A000-~$A320 WBSDAT: WORDS_BUILD list (~800 B)                     [test]       ║
@@ -81,19 +81,19 @@ invisible to `API_ERROR` yet obvious in a framebuffer read.
 
 ## Growth directions at a glance
 
-- Dictionary: grows **up** from `DICT_END` ($23b6) toward the editor store —
-  23,626 B of room up to `EDTXTBASE` ($8000); `LOAD` refuses DP >= $8000.
+- Dictionary: grows **up** from `DICT_END` ($23e3) toward the editor store —
+  23,581 B of room up to `EDTXTBASE` ($8000); `LOAD` refuses DP >= $8000.
 - Editor text store: starts at `EDTXTBASE` ($8000), grows **up**.
 - `WBSDAT` (WORDS_BUILD scratch list, self-test only): from $A000 up.
 - Data stack: top at `DATASTK` ($BFF0), grows **down**.
 - Forth return stack: base at `RETBASE` ($0200), grows **up** (256 B).
 - 6502 hardware stack: SP starts at $FF, grows **down** through $0100-$01FF.
 
-In interactive mode everything between $23b6 and $BFF0 is effectively one
+In interactive mode everything between $23e3 and $BFF0 is effectively one
 growable pool: dictionary up, editor store up, data stack down.
 
-_Figures above are for the production build (`-D TESTBOOT=0`): image 7,094 B,
-`DICT_END` $23b6, banner free 23,626 B — the 47-test self-test is assembled
+_Figures above are for the production build (`-D TESTBOOT=0`): image 7,139 B,
+`DICT_END` $23e3, banner free 23,581 B — the 48-test self-test is assembled
 OUT of it entirely. The CI build (`-D TESTBOOT=1`) adds the self-test (code,
-helpers, messages, data): 15,045 B, `DICT_END` $42c5, free 15,675 B. Exact
+helpers, messages, data): 15,233 B, `DICT_END` $4381, free 15,487 B. Exact
 image size and free-room figures shift with any code change._
