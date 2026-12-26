@@ -18,17 +18,27 @@
 ;
 ; Build & test (from the forth/ directory):
 ;   ./run.sh     assemble + run in the emulator (window)
-;   ./test.sh    headless CI build: -D TESTBOOT=1, runs the 51-test
+;   ./test.sh    headless CI build: -D TESTBOOT=1, runs the 54-test
 ;                boot self-test (debug port -> stderr)
 ;   ./make_hw.sh real-hardware image (FORTHBOOT.neo)
 ; TESTBOOT selects the boot path: =1 (CI) assembles in and runs the
-; 51-test boot self-test; =0 (production: run.sh, make_hw.sh) assembles
+; 54-test boot self-test; =0 (production: run.sh, make_hw.sh) assembles
 ; the self-test -- code, helpers, messages and data -- OUT entirely and
 ; boots straight to logo + banner + REPL. 64tass has no "is-defined"
 ; test, so TESTBOOT must always be passed with -D (a bare
 ; "64tass forth.asm" needs -D TESTBOOT=0 or 1).
 ;
 ; One contiguous image loaded at $0800 (overwrites BASIC).
+;
+; Emulator quirk (do not port blindly): the neo6502-firmware
+; 65C02 core implements absolute CPX/CPY (and absolute CMP/SBC)
+; as 8-bit compares against a single byte, ignoring the high
+; byte of the operand word. This code relies on that throughout
+; (e.g. cpx TIBBASE / cpx NAMBUF compare the register against
+; the length/count byte only). On a spec-compliant 6502 those
+; instructions compare against a 16-bit word and every such
+; site would hang -- rewriting them requires a register-swap
+; compare idiom, not a one-byte patch.
 ;
 ; Memory map:
 ;   $0000-$004F  zero-page hot variables
@@ -401,7 +411,7 @@ entry:
 .endif
         jsr     FORTH_INIT
 .if TESTBOOT
-        ; CI build (-D TESTBOOT=1): run the 51-test boot self-test.
+        ; CI build (-D TESTBOOT=1): run the 54-test boot self-test.
         ; On PASS, st_pp_done wipes the console, draws the logo band
         ; and prints the banner; a FAIL halts at boot_fail.
         lda     #'2'
@@ -921,9 +931,10 @@ dbg_hex_digit:
 ; console (native rts-style; the threaded W_UDOT prints in BASE and
 ; ends in jmp NEXT, so boot code cannot jsr it). Digits are collected
 ; least-significant-first in DBGBUF, then printed reversed -- same
-; algorithm as W_UDOT, divisor forced to 10. UDMOD preserves A/X/Y;
-; WriteCharacter preserves A/X/Y/ZP (Z/N dead), and no flag-dependent
-; branch follows a clobbering call without re-establishing flags.
+; algorithm as W_UDOT, divisor forced to 10. UDMOD clobbers A and
+; CNT (its result is read from SCR1-SCR4); WriteCharacter preserves
+; A/X/Y/ZP (Z/N dead), and no flag-dependent branch follows a
+; clobbering call without re-establishing flags.
 PDEC16:
         lda     SVL
         ora     SVH
@@ -963,8 +974,8 @@ pdec_ploop:
 ; BANNER: startup message on the video console, printed by STARTUP_VIDEO
 ; right after the logo and the cursor park:
 ;   NEO6502 FORTH  (65C02 DTC + MULTITASKING)
-;   [51/51 TESTS OK -- ]N BYTES FREE -- TYPE WORDS
-;   (the "51/51 TESTS OK -- " prefix appears only in the CI build,
+;   [54/54 TESTS OK -- ]N BYTES FREE -- TYPE WORDS
+;   (the "54/54 TESTS OK -- " prefix appears only in the CI build,
 ;   -D TESTBOOT=1; the blank line lets the > prompt start neatly)
 ; N = EDTXTBASE - DP: the runtime dictionary's growth room below the
 ; $8000 editor text store (LOAD enforces the same bound).
@@ -981,7 +992,7 @@ bn_c1:
         jsr     WriteCharacter
         ldx     #0
 .if TESTBOOT
-bn_l2:                            ; "51/51 TESTS OK -- " prefix (CI only)
+bn_l2:                            ; "54/54 TESTS OK -- " prefix (CI only)
         lda     BNR2_MSG,X
         beq     bn_num
         jsr     WriteCharacter
@@ -1019,7 +1030,7 @@ BNR1_MSG:
         .byte 0
 .if TESTBOOT
 BNR2_MSG:
-        .text "51/51 TESTS OK -- "
+        .text "54/54 TESTS OK -- "
         .byte 0
 .endif
 BNR3_MSG:
@@ -1050,7 +1061,22 @@ UDMOD:
 udm_loop:
         asl     SVL
         rol     SVH                 ; carry = next dividend bit
-        rol     SCR1                ; rem = rem*2 + bit
+        rol     SCR1                ; rem = rem*2 + bit (low byte)
+        rol     SCR2                ; rem high byte: bit-7 carry of
+                                   ; SCR1 lands here; the bit-16
+                                   ; carry out is tested below
+        bcc     udm_cmp           ; no overflow: compare rem vs div
+        ; bit-16 overflow: rem*2+bit >= 65536 > div, so always
+        ; subtract (the sbc result wraps mod 65536, which is the
+        ; correct remainder in this case too)
+        sec
+        lda     SCR1
+        sbc     SCR5
+        tax
+        lda     SCR2
+        sbc     SCR6
+        bra     udm_sub
+udm_cmp:
         sec
         lda     SCR1
         sbc     SCR5
@@ -1058,6 +1084,7 @@ udm_loop:
         lda     SCR2
         sbc     SCR6
         bcc     udm_nosub           ; rem < div
+udm_sub:
         stx     SCR1
         sta     SCR2                ; rem -= div
         asl     SCR3
@@ -1132,6 +1159,87 @@ W_DOT:
         jsr     NEGK                    ; kernel negate (threaded words can't jsr)
 wdot_pos:
         jmp     W_UDOT                ; tail-call the threaded U. (ends jmp NEXT)
+
+; W_DOTS ( -- )  print the data stack, signed decimal, "< ... >",
+; bottom item first, TOS last. Stack is left unchanged: the walk
+; reads (DSPL)..(DATASTK-4) then the TOS mirror, using SCRPT as
+; the walk pointer (PDEC16 clobbers SCR1-SCR6/IDX/CNT/SV only).
+; DSP points at NOS, so the slot at DATASTK-2 holds the phantom
+; pre-first-push TOS and is never printed; a single item is TOS
+; alone (SCRPT=$BFEC < DSPL=$BFEE, so the walk is skipped).
+; Empty stack prints "< >".
+W_DOTS:
+        lda     #'<' 
+        jsr     WriteCharacter
+        lda     DSPL
+        cmp     #<DATASTK
+        bne     ds_notempty
+        lda     DSPH
+        cmp     #>DATASTK
+        bne     ds_notempty
+        jmp     ds_close             ; empty: skip walk and TOS
+ds_notempty:
+        lda     #$EC                ; DATASTK-4 = $BFEC
+        sta     SCRPTL
+        lda     #$BF
+        sta     SCRPTH             ; SCRPT = deepest real slot
+ds_check:
+        lda     SCRPTH
+        cmp     DSPH
+        bcc     ds_tos             ; SCRPT high < DSP high: walk done
+        bne     ds_print           ; high >: print this cell
+        lda     SCRPTL
+        cmp     DSPL
+        bcc     ds_tos             ; low <: walk done
+        ; fall through: SCRPT >= DSPL, print the cell at SCRPT
+ds_print:
+        ldy     #0
+        lda     (SCRPTL),Y
+        sta     SVL
+        iny
+        lda     (SCRPTL),Y
+        sta     SVH
+        lda     #' '
+        jsr     WriteCharacter
+        jsr     ds_ps              ; signed decimal (preserves SCRPT)
+        sec
+        lda     SCRPTL
+        sbc     #2
+        sta     SCRPTL
+        lda     SCRPTH
+        sbc     #0
+        sta     SCRPTH             ; SCRPT -= 2 (adjacent sbcs)
+        jmp     ds_check
+ds_tos:
+        lda     TOSL
+        sta     SVL
+        lda     TOSH
+        sta     SVH
+        lda     #' '
+        jsr     WriteCharacter
+        jsr     ds_ps
+ds_close:
+        lda     #' '
+        jsr     WriteCharacter
+        lda     #'>'
+        jsr     WriteCharacter
+        jmp     NEXT
+ds_ps:                           ; SV = signed value -> print signed decimal
+        lda     SVH
+        and     #$80
+        beq     ds_ps_pos
+        lda     #'-'
+        jsr     WriteCharacter
+        sec
+        lda     #0
+        sbc     SVL
+        sta     SVL
+        lda     #0
+        sbc     SVH
+        sta     SVH
+ds_ps_pos:
+        jsr     PDEC16             ; unsigned decimal, divisor forced 10
+        rts
 
 ; W_HEX ( -- )  BASE := 16
 W_HEX:
@@ -1591,6 +1699,32 @@ el_loop:
         jsr     WORD
         lda     NAMBUF
         beq     el_done             ; no more words
+        ; ." special: token '.' + '"' must be handled in both modes
+        ; (immediate words are skipped at interpret level, and a
+        ; non-immediate xt would parse a stale stream at runtime),
+        ; so intercept here and run W_DOTQUOTE directly (rts-style).
+        lda     NAMBUF
+        cmp     #2
+        bne     el_find
+        lda     NAMBUF+1
+        cmp     #'.'
+        beq     el_dotq
+        cmp     #'S'
+        beq     el_squote
+        bra     el_find
+el_dotq:
+        lda     NAMBUF+2
+        cmp     #'"'
+        bne     el_find
+        jsr     W_DOTQUOTE
+        bra     el_loop
+el_squote:
+        lda     NAMBUF+2
+        cmp     #'"'
+        bne     el_find
+        jsr     W_SQUOTE
+        bra     el_loop
+el_find:
         jsr     FIND
         lda     FNDOK
         beq     el_number           ; not a word: try as number
@@ -1959,6 +2093,132 @@ W_ALLOT:
         lda     DPH
         adc     SVH
         sta     DPH
+        jmp     NEXT
+
+; DOCONST: code field of a CONST. Entered via "jsr DOCONST" from
+; its CFA; pushes the 16-bit constant stored in the 2 bytes right
+; after the jsr, then resumes threading.
+DOCONST:
+        pla
+        clc
+        adc     #1                      ; first constant byte after the jsr
+        sta     SVL
+        pla
+        adc     #0
+        sta     SVH                    ; SV = address of the constant
+        ldy     #0
+        lda     (SVL),Y               ; stash value in SCR1/SCR2
+        sta     SCR1
+        iny
+        lda     (SVL),Y
+        sta     SCR2
+        lda     SCR1
+        sta     SVL
+        lda     SCR2
+        sta     SVH                    ; SV = constant value
+        jsr     PUSH
+        jmp     NEXT
+
+; CONST: value CONST name. Pop the value, parse a name, create a
+; header whose code field is "jsr DOCONST", followed by the 2-byte
+; constant value. Executing the word pushes that value.
+W_CONST:
+        jsr     WORD
+        lda     NAMBUF
+        bne     wcst_cont
+        jmp     NEXT                    ; no name: abort (value kept)
+wcst_cont:
+        jsr     POP                     ; SV = constant value
+        ; SCRPT = header start (DP)
+        lda     DPL
+        sta     SCRPTL
+        lda     DPH
+        sta     SCRPTH
+        ldy     #0
+        lda     LASTL
+        sta     (SCRPTL),Y
+        iny
+        lda     LASTH
+        sta     (SCRPTL),Y
+        iny
+        lda     NAMBUF                  ; plain length (no flags)
+        sta     (SCRPTL),Y
+        iny
+        ldx     #0
+wcst_name:
+        cpx     NAMBUF
+        bcs     wcst_name_done
+        lda     NAMBUF+1,X
+        sta     (SCRPTL),Y
+        iny
+        inx
+        jmp     wcst_name
+wcst_name_done:
+        ; CFA = SCRPT + Y + 2 (start of the jsr DOCONST sequence)
+        tya
+        clc
+        adc     #2
+        tax
+        txa
+        clc
+        adc     SCRPTL
+        sta     SCR1
+        lda     SCRPTH
+        bcc     wcst_hi
+        inc     A
+wcst_hi:
+        sta     SCR2                    ; SCR1:SCR2 = CFA
+        ; store CFA into the cfa field at (SCRPT),Y
+        lda     SCR1
+        sta     (SCRPTL),Y
+        iny
+        lda     SCR2
+        sta     (SCRPTL),Y
+        iny                             ; Y = CFA offset
+        ; write "jsr DOCONST" at the CFA: [$20,<DOCONST,>DOCONST]
+        lda     #$20
+        sta     (SCRPTL),Y
+        iny
+        lda     #<DOCONST
+        sta     (SCRPTL),Y
+        iny
+        lda     #>DOCONST
+        sta     (SCRPTL),Y
+        iny                             ; Y = CFA + 3
+        ; DP := CFA + 3 (start of the 2-byte constant area)
+        tya
+        clc
+        adc     SCRPTL
+        sta     DPL
+        lda     SCRPTH
+        bcc     wcst_dp1
+        inc     A
+wcst_dp1:
+        sta     DPH
+        ; LAST := header start
+        lda     SCRPTL
+        sta     LASTL
+        lda     SCRPTH
+        sta     LASTH
+        ; constant area: 2 value bytes at DP, DP += 2
+        ; (DPL/H live on page 3: route the indexed store via SCRPT)
+        lda     DPL
+        sta     SCRPTL
+        lda     DPH
+        sta     SCRPTH
+        ldy     #0
+        lda     SVL
+        sta     (SCRPTL),Y
+        iny
+        lda     SVH
+        sta     (SCRPTL),Y
+        clc
+        lda     DPL
+        adc     #2
+        sta     DPL
+        bcc     wcst_done
+        inc     DPH
+wcst_done:
         jmp     NEXT
 
 ; DOVAR: code field of a VARIABLE. Entered via "jsr DOVAR" from
@@ -2816,6 +3076,326 @@ W_LBRACK:
 W_RBRACK:
         lda     #1
         sta     STATE
+        jmp     NEXT
+
+;***************************************************************
+; W_DOTQUOTE ( rts-style ): ." string"
+; EXEC_LINE intercepts the token ." before FIND (see el_dotquote),
+; so this runs in both modes: it must end in rts, not jmp NEXT.
+; At interpret level (STATE = 0) print the characters until the
+; closing '"' and advance INOFF past it. At compile level
+; (STATE <> 0) compile one xt [W_DQPRINT], then a length byte,
+; then the string bytes. W_DQPRINT (runtime) reads the length
+; byte at IP, prints that many bytes starting at IP+1, advances
+; IP past the string and continues with NEXT -- so the string
+; bytes sit in the thread between the xt and the following xts,
+; and the thread resumes correctly after them.
+; A missing closing '"' ends the string at end-of-line.
+;***************************************************************
+W_DOTQUOTE:
+        lda     INOFF
+        tax                         ; X = TIB index
+        cpx     TIBBASE             ; X > length: no characters at all;
+        beq     dq_start           ; X == length: last char is still valid
+        bcs     dq_eof
+        lda     TIBBASE,X
+        cmp     #' '
+        bne     dq_start           ; first char is not the delimiter
+        inx                         ; skip the single delimiter space
+        bra     dq_start           ; (do not fall into dq_eof below)
+dq_eof:                        ; placed here: bcs from entry is short
+        lda     STATE
+        bne     dq_c_count       ; compile: empty string (count pass ends
+        jmp     dq_i_end          ; at once: X > TIBBASE)
+dq_start:
+        lda     STATE
+        bne     dq_c_count       ; compile (near): short branch
+        jmp     dq_interp        ; interpret: jmp (beq would be too far)
+        ; --- compile mode: count the string, compile [W_DQPRINT],
+        ; then store [len][string] at DP. COMPILE_WORD clobbers
+        ; only SCRPTL/SCRPTH and Y, so the start index survives
+        ; in SCR6.
+dq_c_count:
+        stx     SCR6              ; save string start index
+        stz     CNT               ; string length
+dq_c_loop:
+        cpx     TIBBASE
+        beq     dq_c_check        ; X == length: last char is still valid
+        bcs     dq_c_count_done   ; end of line: unterminated -> end
+dq_c_check:
+        lda     TIBBASE,X
+        cmp     #'"'
+        beq     dq_c_count_close
+        inc     CNT
+        inx
+        jmp     dq_c_loop
+dq_c_count_close:
+        inx                         ; consume the closing '"'
+dq_c_count_done:
+        stx     INOFF
+        lda     #<W_DQPRINT
+        sta     SCR1
+        lda     #>W_DQPRINT
+        sta     SCR2
+        jsr     COMPILE_WORD     ; [W_DQPRINT]
+        ; store [len] then the string bytes at DP
+        lda     DPL
+        sta     SCRPTL
+        lda     DPH
+        sta     SCRPTH
+        ldy     #0
+        lda     CNT
+        sta     (SCRPTL),Y       ; length byte
+        inc     SCRPTL
+        bne     dq_c_len_adv
+        inc     SCRPTH
+dq_c_len_adv:
+        ldx     SCR6
+dq_c_store:
+        cpx     TIBBASE
+        beq     dq_c_scheck       ; X == length: last char is still valid
+        bcs     dq_c_store_done   ; end of line: unterminated -> end
+dq_c_scheck:
+        lda     TIBBASE,X
+        cmp     #'"'
+        beq     dq_c_store_done   ; closing '"' ends the string
+        ldy     #0
+        sta     (SCRPTL),Y
+        inc     SCRPTL
+        bne     dq_c_store_adv
+        inc     SCRPTH
+dq_c_store_adv:
+        inx
+        jmp     dq_c_store
+dq_c_store_done:
+        lda     SCRPTL
+        sta     DPL
+        lda     SCRPTH
+        sta     DPH              ; DP = end of string bytes
+        rts
+dq_interp:
+        ; --- interpret mode: print until the closing '"' ---
+dq_i_loop:
+        cpx     TIBBASE
+        beq     dq_i_check        ; X == length: last char is still valid
+        bcs     dq_i_end
+dq_i_check:
+        lda     TIBBASE,X
+        cmp     #'"'
+        beq     dq_i_close
+        jsr     WriteCharacter    ; preserves A/X/Y/ZP; loop re-flags
+        inx
+        jmp     dq_i_loop
+dq_i_close:
+        inx                         ; consume the closing '"'
+dq_i_end:
+        stx     INOFF
+        rts
+
+;***************************************************************
+; W_DQPRINT ( -- )  runtime for compiled ." : IP (already past
+; the xt, via NEXT) points at a length byte followed by that
+; many string bytes in the thread. Print them, advance IP past
+; the string and continue with NEXT. WriteCharacter preserves
+; A/X/Y and zero page, so CNT survives the print loop.
+;***************************************************************
+W_DQPRINT:
+        lda     (IPL)             ; length byte at IP
+        sta     CNT
+        inc     IPL
+        bne     dq_p_adv
+        inc     IPH
+dq_p_adv:
+        lda     CNT
+        beq     dq_p_done        ; empty string: nothing to print
+dq_p_loop:
+        lda     (IPL)
+        jsr     WriteCharacter
+        inc     IPL
+        bne     dq_p_next
+        inc     IPH
+dq_p_next:
+        dec     CNT
+        bne     dq_p_loop
+dq_p_done:
+        jmp     NEXT
+
+;***************************************************************
+; W_SQUOTE ( rts-style ): S" string" -- ANS string word. Interpret:
+; copy the string into the $C000 buffer and push its address
+; (deeper) and the length (on top) -- a TIB address would be
+; overwritten by the next input line. Compile: count the string,
+; compile [W_SQPRINT] then store [len][string] at DP, like ." .
+; Mirrors W_DOTQUOTE's entry and loops (last-char beq fix).
+;***************************************************************
+W_SQUOTE:
+        lda     INOFF
+        tax                         ; X = TIB index
+        cpx     TIBBASE             ; X > length: no characters at all;
+        beq     sq_start           ; X == length: last char is still valid
+        bcs     sq_eof
+        lda     TIBBASE,X
+        cmp     #' '
+        bne     sq_start           ; first char is not the delimiter
+        inx                         ; skip the single delimiter space
+        bra     sq_start           ; (do not fall into sq_eof below)
+sq_eof:                        ; placed here: bcs from entry is short
+        lda     STATE
+        bne     sq_c_count       ; compile: empty string (count pass ends
+        jmp     sq_i_end          ; at once: X > TIBBASE)
+sq_start:
+        lda     STATE
+        bne     sq_c_count       ; compile (near): short branch
+        jmp     sq_interp        ; interpret: jmp (beq would be too far)
+        ; --- compile mode: count the string, compile [W_SQPRINT],
+        ; then store [len][string] at DP. COMPILE_WORD clobbers
+        ; only SCRPTL/SCRPTH and Y, so the start index survives
+        ; in SCR6.
+sq_c_count:
+        stx     SCR6              ; save string start index
+        stz     CNT               ; string length
+sq_c_loop:
+        cpx     TIBBASE
+        beq     sq_c_check        ; X == length: last char is still valid
+        bcs     sq_c_count_done   ; end of line: unterminated -> end
+sq_c_check:
+        lda     TIBBASE,X
+        cmp     #'"'
+        beq     sq_c_count_close
+        inc     CNT
+        inx
+        jmp     sq_c_loop
+sq_c_count_close:
+        inx                         ; consume the closing '"'
+sq_c_count_done:
+        stx     INOFF
+        lda     #<W_SQPRINT
+        sta     SCR1
+        lda     #>W_SQPRINT
+        sta     SCR2
+        jsr     COMPILE_WORD     ; [W_SQPRINT]
+        ; store [len] then the string bytes at DP
+        lda     DPL
+        sta     SCRPTL
+        lda     DPH
+        sta     SCRPTH
+        ldy     #0
+        lda     CNT
+        sta     (SCRPTL),Y       ; length byte
+        inc     SCRPTL
+        bne     sq_c_len_adv
+        inc     SCRPTH
+sq_c_len_adv:
+        ldx     SCR6
+sq_c_store:
+        cpx     TIBBASE
+        beq     sq_c_scheck       ; X == length: last char is still valid
+        bcs     sq_c_store_done   ; end of line: unterminated -> end
+sq_c_scheck:
+        lda     TIBBASE,X
+        cmp     #'"'
+        beq     sq_c_store_done   ; closing '"' ends the string
+        ldy     #0
+        sta     (SCRPTL),Y
+        inc     SCRPTL
+        bne     sq_c_store_adv
+        inc     SCRPTH
+sq_c_store_adv:
+        inx
+        jmp     sq_c_store
+sq_c_store_done:
+        lda     SCRPTL
+        sta     DPL
+        lda     SCRPTH
+        sta     DPH              ; DP = end of string bytes
+        rts
+sq_interp:
+        stx     SCR6              ; save string start index
+        stz     CNT               ; string length
+sq_i_loop:
+        cpx     TIBBASE
+        beq     sq_i_check        ; X == length: last char is still valid
+        bcs     sq_i_end
+sq_i_check:
+        lda     TIBBASE,X
+        cmp     #'"'
+        beq     sq_i_close
+        inc     CNT
+        inx
+        jmp     sq_i_loop
+sq_i_close:
+        inx                         ; consume the closing '"'
+        stx     INOFF
+        ; Copy the string into the dedicated $C000 buffer: a TIB
+        ; address would be overwritten by the next input line
+        ; (e.g. a following TYPE line rewrites TIB[1..4], so the
+        ; first byte seen at the old addr becomes 'E' from
+        ; "TYPE"). $C000-$C0FA is free RAM (INCLUDE uses it only
+        ; transiently); the next S" overwrites it, as expected
+        ; for a scratch string buffer.
+        lda     CNT
+        sta     SCR1              ; remaining count
+        ldy     #0               ; dest offset
+        lda     SCR6
+        tax                      ; X = TIB start index
+sq_i_copy:
+        lda     SCR1
+        beq     sq_i_copy_done
+        lda     TIBBASE,X
+        sta     $C000,Y
+        inx
+        iny
+        dec     SCR1
+        jmp     sq_i_copy
+sq_i_copy_done:
+        lda     #$00
+        sta     SVL
+        lda     #$C0
+        sta     SVH               ; addr = $C000 buffer
+        jsr     PUSH             ; push addr (deeper)
+        lda     CNT
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH             ; push len (on top)
+        rts
+sq_i_end:
+        stx     INOFF
+        rts
+
+;***************************************************************
+; W_SQPRINT ( -- addr len )  runtime for compiled S" : IP (already
+; past the xt, via NEXT) points at a length byte followed by that
+; many string bytes in the thread. Push the address of the first
+; char (deeper) and the length (on top), advance IP past the
+; string and continue with NEXT. PUSH preserves IPL/IPH/CNT.
+;***************************************************************
+W_SQPRINT:
+        lda     (IPL)             ; length byte at IP
+        sta     CNT              ; save len
+        inc     IPL
+        bne     sq_p_adv1
+        inc     IPH              ; IP = first char = addr
+sq_p_adv1:
+        lda     IPL
+        sta     SVL
+        lda     IPH
+        sta     SVH
+        jsr     PUSH             ; push addr (deeper)
+        lda     CNT
+        sta     SVL
+        lda     #0
+        sta     SVH
+        jsr     PUSH             ; push len (on top)
+        ldx     CNT              ; X = len: advance IP past the string
+sq_p_loop:
+        dex
+        bmi     sq_p_done
+        inc     IPL
+        bne     sq_p_loop
+        inc     IPH
+        jmp     sq_p_loop
+sq_p_done:
         jmp     NEXT
 
 ;***************************************************************
@@ -5464,6 +6044,110 @@ st_t23done:
 st_t24nf:
         jsr     st_fail
 st_t24done:
+        ; --- UDMOD direct checks (still CURTEST 24): remainder's
+        ; high byte must be shifted (divisors >= 129) and 16-bit
+        ; divisors must work. 32768 / 255 = 128 rem 128 ---
+        lda     #$00
+        sta     SVL
+        lda     #$80
+        sta     SVH
+        lda     #255
+        sta     SCR5
+        lda     #0
+        sta     SCR6
+        jsr     UDMOD
+        lda     SCR1
+        cmp     #128
+        FAILJMP st_t24udm
+        lda     SCR2
+        FAILJMP st_t24udm
+        lda     SCR3
+        cmp     #128
+        FAILJMP st_t24udm
+        lda     SCR4
+        FAILJMP st_t24udm
+        ; 32768 / 129 = 254 rem 2 ---
+        lda     #$00
+        sta     SVL
+        lda     #$80
+        sta     SVH
+        lda     #129
+        sta     SCR5
+        lda     #0
+        sta     SCR6
+        jsr     UDMOD
+        lda     SCR1
+        cmp     #2
+        FAILJMP st_t24udm
+        lda     SCR2
+        FAILJMP st_t24udm
+        lda     SCR3
+        cmp     #254
+        FAILJMP st_t24udm
+        lda     SCR4
+        FAILJMP st_t24udm
+        ; 32768 / 256 = 128 rem 0 (16-bit divisor) ---
+        lda     #$00
+        sta     SVL
+        lda     #$80
+        sta     SVH
+        lda     #0
+        sta     SCR5
+        lda     #1
+        sta     SCR6
+        jsr     UDMOD
+        lda     SCR1
+        FAILJMP st_t24udm
+        lda     SCR2
+        FAILJMP st_t24udm
+        lda     SCR3
+        cmp     #128
+        FAILJMP st_t24udm
+        lda     SCR4
+        FAILJMP st_t24udm
+        ; 65535 / 65535 = 1 rem 0 ---
+        lda     #$FF
+        sta     SVL
+        lda     #$FF
+        sta     SVH
+        lda     #$FF
+        sta     SCR5
+        lda     #$FF
+        sta     SCR6
+        jsr     UDMOD
+        lda     SCR1
+        FAILJMP st_t24udm
+        lda     SCR2
+        FAILJMP st_t24udm
+        lda     SCR3
+        cmp     #1
+        FAILJMP st_t24udm
+        lda     SCR4
+        FAILJMP st_t24udm
+        ; 65534 / 65535 = 0 rem 65534 ---
+        lda     #$FE
+        sta     SVL
+        lda     #$FF
+        sta     SVH
+        lda     #$FF
+        sta     SCR5
+        lda     #$FF
+        sta     SCR6
+        jsr     UDMOD
+        lda     SCR1
+        cmp     #$FE
+        FAILJMP st_t24udm
+        lda     SCR2
+        cmp     #$FF
+        FAILJMP st_t24udm
+        lda     SCR3
+        FAILJMP st_t24udm
+        lda     SCR4
+        FAILJMP st_t24udm
+        bra     st_t24ok
+st_t24udm:
+        jsr     st_fail
+st_t24ok:
         XCALL W_DEC                       ; restore BASE=10 (T28 parses "42")
 
         ; --- T25: nested colon definitions (DTC) --
@@ -6943,6 +7627,381 @@ st_t51fail:
         jsr     st_fail
 st_t51done:
 
+        ; --- T52: ." -- interpret mode must advance past the closing
+        ; '"' so the following word (99 / 7) still parses; compile
+        ; mode must compile [addr][len][TYPE] so the following
+        ; literal (42) still runs when the definition executes.
+        lda     #52
+        sta     CURTEST
+        STLINE  TS_52interp      ; ." HELLO WORLD" 99
+        lda     TOSL
+        cmp     #99
+        FAILJMP st_t52fail
+        lda     TOSH
+        FAILJMP st_t52fail
+        XCALL   W_DROP
+        STLINE  TS_52empty      ; ." " 7
+        lda     TOSL
+        cmp     #7
+        FAILJMP st_t52fail
+        XCALL   W_DROP
+        STLINE  TS_52def       ; : T52MSG ." HELLO" 42 ;
+        ; Pin the compile path's stored bytes: string start = DP-11
+        ; (string 5 + literal 42 = 4 + W_EXIT 2; header 11 +
+        ; jsr DOCOL 3 + [W_DQPRINT] 2 + length byte 1 = 17 bytes
+        ; precede the string).
+        lda     DPL
+        sec
+        sbc     #11
+        sta     SCRPTL
+        lda     DPH
+        sbc     #0
+        sta     SCRPTH
+        ldy     #0
+        lda     (SCRPTL),Y
+        cmp     #'H'
+        FAILJMP st_t52fail
+        iny
+        lda     (SCRPTL),Y
+        cmp     #'E'
+        FAILJMP st_t52fail
+        iny
+        lda     (SCRPTL),Y
+        cmp     #'L'
+        FAILJMP st_t52fail
+        iny
+        lda     (SCRPTL),Y
+        cmp     #'L'
+        FAILJMP st_t52fail
+        iny
+        lda     (SCRPTL),Y
+        cmp     #'O'
+        FAILJMP st_t52fail
+        STLINE  TS_52run       ; T52MSG -> 42
+        lda     TOSL
+        cmp     #42
+        FAILJMP st_t52fail
+        lda     TOSH
+        FAILJMP st_t52fail
+        XCALL   W_DROP
+        ; --- S" : interpret pushes addr (deeper) then len (on top) ---
+        lda     #<DATASTK
+        sta     DSPL
+        lda     #>DATASTK
+        sta     DSPH
+        STLINE  TS_52sqinterp  ; S" HELLO" 99
+        lda     TOSL
+        cmp     #99
+        FAILJMP st_t52fail
+        lda     TOSH
+        FAILJMP st_t52fail
+        lda     DSPL
+        cmp     #$EA            ; DATASTK-6 = $BFEA (3 items)
+        FAILJMP st_t52fail
+        lda     DSPH
+        cmp     #$BF
+        FAILJMP st_t52fail
+        ldy     #0
+        lda     (DSPL),Y       ; NOS cell must be len = 5
+        cmp     #5
+        FAILJMP st_t52fail
+        iny
+        lda     (DSPL),Y
+        FAILJMP st_t52fail
+        iny
+        lda     (DSPL),Y       ; addr low = $00 ($C000 buffer)
+        FAILJMP st_t52fail
+        iny
+        lda     (DSPL),Y       ; addr high = $C0
+        cmp     #$C0
+        FAILJMP st_t52fail
+        lda     $C000           ; buffer must hold 'H'
+        cmp     #'H'
+        FAILJMP st_t52fail
+        lda     $C004           ; buffer must hold 'O'
+        cmp     #'O'
+        FAILJMP st_t52fail
+        ; --- two-line: S" HELLO" then TYPE on the next line.
+        ; The addr must survive the next line's TIB overwrite
+        ; (the $C000 buffer, not the TIB). ---
+        lda     #<DATASTK
+        sta     DSPL
+        lda     #>DATASTK
+        sta     DSPH
+        STLINE  TS_52sqline1   ; S" HELLO"
+        lda     TOSL
+        cmp     #5
+        FAILJMP st_t52fail
+        lda     TOSH
+        FAILJMP st_t52fail
+        lda     DSPL
+        cmp     #$EC            ; DATASTK-4 = $BFEC (2 items)
+        FAILJMP st_t52fail
+        lda     DSPH
+        cmp     #$BF
+        FAILJMP st_t52fail
+        ldy     #0
+        lda     (DSPL),Y       ; NOS cell must be addr low = 0
+        FAILJMP st_t52fail
+        iny
+        lda     (DSPL),Y       ; addr high = $C0
+        cmp     #$C0
+        FAILJMP st_t52fail
+        STLINE  TS_52sqline2   ; TYPE (prints HELLO; stack consumed)
+        lda     DSPL
+        cmp     #<DATASTK     ; stack back to empty
+        FAILJMP st_t52fail
+        lda     DSPH
+        cmp     #>DATASTK
+        FAILJMP st_t52fail
+        lda     $C000           ; buffer still 'H' after TYPE line
+        cmp     #'H'
+        FAILJMP st_t52fail
+        lda     $C004
+        cmp     #'O'
+        FAILJMP st_t52fail
+        ; --- S" empty: S" " 7 -> len 0, TOS 7 ---
+        lda     #<DATASTK
+        sta     DSPL
+        lda     #>DATASTK
+        sta     DSPH
+        STLINE  TS_52sqempty   ; S" " 7
+        lda     TOSL
+        cmp     #7
+        FAILJMP st_t52fail
+        lda     TOSH
+        FAILJMP st_t52fail
+        lda     DSPL
+        cmp     #$EA
+        FAILJMP st_t52fail
+        ldy     #0
+        lda     (DSPL),Y       ; NOS cell must be len = 0
+        FAILJMP st_t52fail
+        ; --- S" compile: : T52SQ S" HELLO" 42 ; ---
+        STLINE  TS_52sqdef     ; : T52SQ S" HELLO" 42 ;
+        lda     DPL
+        sec
+        sbc     #11
+        sta     SCRPTL
+        lda     DPH
+        sbc     #0
+        sta     SCRPTH
+        ldy     #0
+        lda     (SCRPTL),Y
+        cmp     #'H'
+        FAILJMP st_t52fail
+        iny
+        lda     (SCRPTL),Y
+        cmp     #'E'
+        FAILJMP st_t52fail
+        iny
+        lda     (SCRPTL),Y
+        cmp     #'L'
+        FAILJMP st_t52fail
+        iny
+        lda     (SCRPTL),Y
+        cmp     #'L'
+        FAILJMP st_t52fail
+        iny
+        lda     (SCRPTL),Y
+        cmp     #'O'
+        FAILJMP st_t52fail
+        lda     #<DATASTK
+        sta     DSPL
+        lda     #>DATASTK
+        sta     DSPH
+        STLINE  TS_52sqrun     ; T52SQ -> addr, len, 42
+        lda     TOSL
+        cmp     #42
+        FAILJMP st_t52fail
+        lda     TOSH
+        FAILJMP st_t52fail
+        lda     DSPL
+        cmp     #$EA
+        FAILJMP st_t52fail
+        lda     DSPH
+        cmp     #$BF
+        FAILJMP st_t52fail
+        ; recompute DP-11 (EXEC_LINE may clobber SCRPT)
+        lda     DPL
+        sec
+        sbc     #11
+        sta     SCRPTL
+        lda     DPH
+        sbc     #0
+        sta     SCRPTH
+        ldy     #0
+        lda     (DSPL),Y       ; NOS cell must be len = 5
+        cmp     #5
+        FAILJMP st_t52fail
+        iny
+        lda     (DSPL),Y
+        FAILJMP st_t52fail
+        iny
+        lda     (DSPL),Y       ; addr low = DP-11 (first char)
+        cmp     SCRPTL
+        FAILJMP st_t52fail
+        iny
+        lda     (DSPL),Y       ; addr high = DP-11 high
+        cmp     SCRPTH
+        FAILJMP st_t52fail
+        bra     st_t52done
+st_t52fail:
+        jsr     st_fail
+st_t52done:
+
+        ; --- T53: .S must leave the stack unchanged (checked via
+        ; TOS, DSP and the NOS cell), including on an empty stack.
+        ; (Printed text is console-only; stack integrity is what
+        ; headless can pin.)
+        lda     #53
+        sta     CURTEST
+        lda     #<DATASTK
+        sta     DSPL
+        lda     #>DATASTK
+        sta     DSPH             ; reset to empty before pushing
+        STLINE  TS_53push      ; 10 -5 20 .S
+        lda     TOSL
+        cmp     #20
+        FAILJMP st_t53fail
+        lda     TOSH
+        FAILJMP st_t53fail
+        lda     DSPL
+        cmp     #$EA            ; DATASTK-6 = $BFEA (3 items)
+        FAILJMP st_t53fail
+        lda     DSPH
+        cmp     #$BF
+        FAILJMP st_t53fail
+        ldy     #0
+        lda     (DSPL),Y       ; NOS cell must still be -5 = $FFFB
+        cmp     #$FB
+        FAILJMP st_t53fail
+        iny
+        lda     (DSPL),Y
+        cmp     #$FF
+        FAILJMP st_t53fail
+        XCALL   W_DROP
+        XCALL   W_DROP
+        XCALL   W_DROP
+        lda     #<DATASTK
+        sta     DSPL
+        lda     #>DATASTK
+        sta     DSPH
+        STLINE  TS_53empty     ; .S on empty stack
+        lda     DSPL
+        cmp     #<DATASTK
+        FAILJMP st_t53fail
+        lda     DSPH
+        cmp     #>DATASTK
+        FAILJMP st_t53fail
+        ; --- single item: 5 .S (walk skipped, TOS only) ---
+        lda     #<DATASTK
+        sta     DSPL
+        lda     #>DATASTK
+        sta     DSPH
+        STLINE  TS_53single    ; 5 .S
+        lda     TOSL
+        cmp     #5
+        FAILJMP st_t53fail
+        lda     TOSH
+        FAILJMP st_t53fail
+        lda     DSPL
+        cmp     #$EE            ; DATASTK-2 = $BEEE
+        FAILJMP st_t53fail
+        lda     DSPH
+        cmp     #$BF
+        FAILJMP st_t53fail
+        ; --- -32768 .S (sign-flip boundary) ---
+        lda     #<DATASTK
+        sta     DSPL
+        lda     #>DATASTK
+        sta     DSPH
+        STLINE  TS_53neg       ; -32768 .S
+        lda     TOSL
+        FAILJMP st_t53fail
+        lda     TOSH
+        cmp     #$80
+        FAILJMP st_t53fail
+        lda     DSPL
+        cmp     #$EE
+        FAILJMP st_t53fail
+        lda     DSPH
+        cmp     #$BF
+        FAILJMP st_t53fail
+        ; --- deep stack: 12 items (DSPL crosses $BF00) ---
+        lda     #<DATASTK
+        sta     DSPL
+        lda     #>DATASTK
+        sta     DSPH
+        STLINE  TS_53deep      ; 1 2 3 4 5 6 7 8 9 10 11 12 .S
+        lda     TOSL
+        cmp     #12
+        FAILJMP st_t53fail
+        lda     TOSH
+        FAILJMP st_t53fail
+        lda     DSPL
+        cmp     #$D8           ; DATASTK-24 = $BFD8
+        FAILJMP st_t53fail
+        lda     DSPH
+        cmp     #$BF
+        FAILJMP st_t53fail
+        ldy     #0
+        lda     (DSPL),Y       ; NOS cell must still be 11
+        cmp     #11
+        FAILJMP st_t53fail
+        iny
+        lda     (DSPL),Y
+        FAILJMP st_t53fail
+        ; --- compiled .S: : SHOW .S ; then SHOW ---
+        STLINE  TS_53def       ; : SHOW .S ;
+        STLINE  TS_53run       ; SHOW
+        lda     TOSL
+        cmp     #12
+        FAILJMP st_t53fail
+        lda     TOSH
+        FAILJMP st_t53fail
+        lda     DSPL
+        cmp     #$D8
+        FAILJMP st_t53fail
+        lda     DSPH
+        cmp     #$BF
+        FAILJMP st_t53fail
+        bra     st_t53done
+st_t53fail:
+        jsr     st_fail
+st_t53done:
+
+        ; --- T54: CONST -- 4660 CONST T54C defines T54C; executing
+        ; it pushes 4660 (0x1234) ---
+        lda     #54
+        sta     CURTEST
+        lda     #<DATASTK
+        sta     DSPL
+        lda     #>DATASTK
+        sta     DSPH             ; reset to empty before defining
+        STLINE  TS_54def       ; 4660 CONST T54C
+        ; FIND must locate T54C
+        lda     #<TS_54c
+        sta     SCRPTL
+        lda     #>TS_54c
+        sta     SCRPTH
+        jsr     COPYNAM                   ; NAMBUF <- "T54C"
+        jsr     FIND
+        lda     FNDOK
+        beq     st_t54fail
+        STLINE  TS_54fetch     ; T54C -> TOS = 4660
+        lda     TOSL
+        cmp     #$34
+        bne     st_t54fail
+        lda     TOSH
+        cmp     #$12
+        bne     st_t54fail
+        XCALL   W_DROP                    ; don't leak the 4660
+        bra     st_t54done
+st_t54fail:
+        jsr     st_fail
+st_t54done:
+
         ; --- report ---
         lda     TESTFAIL
         bne     st_rf            ; failures: tramp below (short branch)
@@ -7343,11 +8402,12 @@ TS_words:   .text "WORDS"
 ; T17: exact expected WORDS output (newest first, one leading
 ; space per name, then NUL). Must mirror the DEFW chain below.
 TS_words_exp:
-            .text " ] [ SPAWN SEM! PRIO! KEY? NOTE SFX BEEP"
+            .byte $20,$53,$22,$20,$2E,$22,$20,$2E,$53,$20,$5D,$20,$5B
+            .text " SPAWN SEM! PRIO! KEY? NOTE SFX BEEP"
             .text " SND-CH-RESET SND-RESET SPR-HIT SPR-HIDE"
             .text " SPR-SET SPR-RESET ELLIPSE RECT LINE PLOT"
             .text " COLOR CLS MS PAUSE ADD_TASK CREATE_TASK I"
-            .text " R> >R VARIABLE ALLOT HERE ' MS? WORDS EDIT"
+            .text " R> >R VARIABLE CONST ALLOT HERE ' MS? WORDS EDIT"
             .text " INCLUDE LOAD SAVE LOOP DO UNTIL BEGIN THEN"
             .text " ELSE IF ; : BASE! DEC HEX U. . TYPE KEY"
             .text " SPACE CR EMIT C! C@ ! @ NIP OVER SWAP DROP"
@@ -7629,6 +8689,47 @@ TS_51run2:  .text "T51FN2"
 TS_51brk:   .text "["
             .byte 0
 
+; T52: ." lines (byte-encoded: .text cannot embed a '"' char).
+; TS_52interp: ." HELLO WORLD" 99   TS_52empty: ." " 7
+; TS_52def:    : T52MSG ." HELLO" 42 ;
+TS_52interp: .byte $2E,$22,$20,$48,$45,$4C,$4C,$4F,$20,$57,$4F,$52,$4C,$44,$22,$20,$39,$39,0
+TS_52empty:  .byte $2E,$22,$20,$22,$20,$37,0
+TS_52def:    .byte $3A,$20,$54,$35,$32,$4D,$53,$47,$20,$2E,$22,$20,$48,$45,$4C,$4C,$4F,$22,$20,$34,$32,$20,$3B,0
+TS_52run:    .text "T52MSG"
+            .byte 0
+TS_52sqinterp: .byte $53,$22,$20,$48,$45,$4C,$4C,$4F,$22,$20,$39,$39,0
+TS_52sqempty:  .byte $53,$22,$20,$22,$20,$37,0
+TS_52sqdef:    .byte $3A,$20,$54,$35,$32,$53,$51,$20,$53,$22,$20,$48,$45,$4C,$4C,$4F,$22,$20,$34,$32,$20,$3B,0
+TS_52sqrun:    .text "T52SQ"
+            .byte 0
+TS_52sqline1:  .byte $53,$22,$20,$48,$45,$4C,$4C,$4F,$22,0
+TS_52sqline2:  .text "TYPE"
+            .byte 0
+
+; T53: .S lines
+TS_53push:   .text "10 -5 20 .S"
+            .byte 0
+TS_53empty:  .text ".S"
+            .byte 0
+TS_53single: .text "5 .S"
+            .byte 0
+TS_53neg:    .text "-32768 .S"
+            .byte 0
+TS_53deep:   .text "1 2 3 4 5 6 7 8 9 10 11 12 .S"
+            .byte 0
+TS_53def:    .text ": SHOW .S ;"
+            .byte 0
+TS_53run:    .text "SHOW"
+            .byte 0
+
+; T54: CONST lines
+TS_54def:    .text "4660 CONST T54C"
+            .byte 0
+TS_54fetch:  .text "T54C"
+            .byte 0
+TS_54c:      .text "T54C"
+            .byte 0
+
 ; editor self-test (T12) line contents, copied into EDLINEBUF
 TS_edAB:    .text "AB"
             .byte 0
@@ -7883,7 +8984,8 @@ H_MSQ:     DEFW H_WORDS,       3,        W_MSQ,     "MS?"
 H_TICK:    DEFW H_MSQ,         1,        W_TICK,    "'"
 H_HERE:    DEFW H_TICK,        4,        W_HERE,    "HERE"
 H_ALLOT:   DEFW H_HERE,        5,        W_ALLOT,   "ALLOT"
-H_VAR:     DEFW H_ALLOT,       8,        W_VAR,     "VARIABLE"
+H_CONST:   DEFW H_ALLOT,       5,        W_CONST,   "CONST"
+H_VAR:     DEFW H_CONST,       8,        W_VAR,     "VARIABLE"
 H_TO_R:    DEFW H_VAR,         2,        W_TO_R,    ">R"
 H_FROM_R:  DEFW H_TO_R,        2,        W_FROM_R,  "R>"
 H_I:       DEFW H_FROM_R,      1,        W_I,       "I"
@@ -7912,8 +9014,19 @@ H_SEMSET:  DEFW H_PRIOSET,     4,        W_SEM_SET,    "SEM!"
 H_SPAWN:   DEFW H_SEMSET,      5,        SPAWNDEF,     "SPAWN"
 H_LBRACK:  DEFW H_SPAWN,       1|$40,    W_LBRACK,     "["
 H_RBRACK:  DEFW H_LBRACK,      1,        W_RBRACK,     "]"
+H_DOTS:    DEFW H_RBRACK,      2,        W_DOTS,      ".S"
+H_DOTQUOTE:
+        .word H_DOTS
+        .byte 2|$40                ; immediate; EXEC_LINE intercepts it
+        .byte $2E, $22            ; name: '.' '"' (no .text escape for '"')
+        .word W_DOTQUOTE
+H_SQUOTE:
+        .word H_DOTQUOTE
+        .byte 2|$40                ; immediate; EXEC_LINE intercepts it
+        .byte $53, $22            ; name: 'S' '"' (no .text escape for '"')
+        .word W_SQUOTE
 
-LAST_WORD = H_RBRACK
+LAST_WORD = H_SQUOTE
 DICT_END  = *
 
 ;***************************************************************

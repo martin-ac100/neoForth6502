@@ -27,11 +27,11 @@ drawn across the top (`DRAW_LOGO`, a table-driven renderer over the static
 store — 23,522 bytes at boot), followed by a blank line so the `> ` prompt
 starts neatly underneath, and it drops into the interactive loop.
 
-The 51-test boot self-test is CI-only: `test.sh` assembles with
+The 54-test boot self-test is CI-only: `test.sh` assembles with
 `-D TESTBOOT=1` and runs it at boot (reported on the debug port, i.e. the
 emulator's stderr — `FORTH SELF-TEST: PASS`); on PASS the dictionary
 (`DP`/`LAST`) and the scheduler (`FIRST_TASK`/`CUR_TASK`) are reset to boot
-state, and the banner's second line gains a `51/51 TESTS OK -- ` prefix.
+state, and the banner's second line gains a `54/54 TESTS OK -- ` prefix.
 On FAIL the console shows `FORTH SELF-TEST: FAIL` instead and the machine
 halts (the debug-port report is the only place the failing test numbers
 appear). The production build omits the self-test entirely — the test code
@@ -42,9 +42,9 @@ is still in the source, just not run.
 | | | | |
 |---|---|---|---|
 | `+` `-` `*` `NEGATE` | `=` `U<` | `DUP` `DROP` `SWAP` `OVER` `NIP` | `@` `!` `C@` `C!` |
-| `EMIT` `CR` `SPACE` `KEY` `KEY?` `TYPE` | `.` `U.` | `HEX` `DEC` `BASE!` | `:` `;` `[` `]` |
+| `EMIT` `CR` `SPACE` `KEY` `KEY?` `TYPE` | `.` `U.` `.S` `."` `S"` | `HEX` `DEC` `BASE!` | `:` `;` `[` `]` |
 | `IF` `ELSE` `THEN` | `BEGIN` `UNTIL` | `DO` `LOOP` `I` | `SAVE` `LOAD` `INCLUDE` `EDIT` |
-| `'` | `HERE` `ALLOT` | `VARIABLE` | `>R` `R>` |
+| `'` | `HERE` `ALLOT` | `VARIABLE` `CONST` | `>R` `R>` |
 | `MS?` | `WORDS` | | |
 | `PAUSE` | `MS` | `CREATE_TASK` | `ADD_TASK` |
 | `SPAWN` | `PRIO!` | `SEM!` | |
@@ -95,6 +95,9 @@ is still in the source, just not run.
   address of a 2-byte data cell; use `!`/`@` to store and fetch it. `!` is
   ANS-standard `( x addr -- )` — the value goes deeper and the address ends
   up on top, so the increment idiom is `VAR @ 1 + VAR !`.
+- `value CONST name` defines a word whose code field (`jsr DOCONST`) pushes
+  the stored 2-byte constant value, e.g. `4660 CONST MAX` then `MAX .`
+  prints `4660`.
 - `MS?` pushes the system clock in milliseconds (low 16 bits of the kernel's
   100 Hz timer converted: `ms = ticks*10`). It is a non-blocking query.
 - `MS n` suspends the current task for `n` ms (busy-wait on the 100 Hz timer)
@@ -331,7 +334,7 @@ threaded code — no interpreted dispatch loop, no tagged triples:
   region the runtime dictionary grows up through. It is *not* at the spec's
   `$0700`: historically `WORDS`' `WRDBUF` at `$0640` grew into that region
   (that buffer is gone — `WORDS` streams now — but `MAIN_TCB` stays put).
-- `test.sh` assembles with `-D TESTBOOT=1` (the 51-test boot self-test),
+- `test.sh` assembles with `-D TESTBOOT=1` (the 54-test boot self-test),
   runs with `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy` and a
   timeout; exit 124 (still running at timeout) + the PASS banner means success.
   `run.sh`/`make_hw.sh` build with `-D TESTBOOT=0` and skip the self-test.
