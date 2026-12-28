@@ -4149,7 +4149,10 @@ fb_sizeset:
         jsr     FB_DRAW
 fb_keyloop:
         jsr     FB_POLL
-        beq     fb_keyloop                 ; no key yet
+        cmp     #0                         ; FB_POLL's delay loop ends
+        beq     fb_keyloop                 ; in DEX (X=0 -> Z=1), so the
+                                           ; flags it returns are useless:
+                                           ; re-test A explicitly. No key yet
         cmp     #$17                       ; UP
         beq     fb_t_up
         cmp     #$13                       ; DOWN
@@ -4218,11 +4221,17 @@ fb_dn:
         inc     FBSEL
         stz     FBPV
         stz     FBLOADED
+        lda     FBSEL
+        cmp     FB_VIS
+        bcc     fb_dn_draw                 ; sel still in first window:
+                                           ; top must NOT be set from a
+                                           ; sel-VIS underflow (that
+                                           ; blanked the whole list)
         sec
         lda     FBSEL
         sbc     FB_VIS
+        inc     a                          ; top needed if sel is past window
         sta     FB_TMP
-        inc     FB_TMP                     ; top needed if sel is past window
         lda     FBTOP
         cmp     FB_TMP
         bcs     fb_dn_draw                 ; top >= needed: window ok
@@ -4258,14 +4267,18 @@ fb_end_main:
         sta     FBSEL
         stz     FBPV
         stz     FBLOADED
+        lda     FBSEL
+        cmp     FB_VIS
+        bcc     fb_end_draw                ; last entry still in first
+                                           ; window: no underflow top
         sec
         lda     FBSEL
         sbc     FB_VIS
+        inc     a                          ; top needed
         sta     FB_TMP
-        inc     FB_TMP
         lda     FBTOP
         cmp     FB_TMP
-        bcs     fb_end_draw
+        bcs     fb_end_draw                ; top >= needed: window ok
         lda     FB_TMP
         sta     FBTOP
 fb_end_draw:
@@ -4303,12 +4316,13 @@ FB_POLL:
         lda     #GRP_CONSOLE
         sta     API_COMMAND
         jsr     WaitMessage
-        lda     API_PARAMS
         ldx     #200                       ; brief pause between polls
 fb_poll_wait:
         dex
         bne     fb_poll_wait
-        rts
+        lda     API_PARAMS                 ; reload after the delay loop:
+        rts                                ; DEX left Z=1 (X=0), so flags
+                                           ; must be re-established from A
 
 ; FB_ACTION: A = 0 (INCLUDE) or 1 (LOAD). Builds a synthetic
 ; "INCLUDE name" / "LOAD name" line in the TIB and runs it
