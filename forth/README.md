@@ -24,7 +24,7 @@ drawn across the top (`DRAW_LOGO`, a table-driven renderer over the static
     N BYTES FREE -- TYPE WORDS
 
 (N = `$8000 - HERE`, the dictionary's growth room below the editor text
-store — 23,522 bytes at boot), followed by a blank line so the `> ` prompt
+store — 22,647 bytes at boot), followed by a blank line so the `> ` prompt
 starts neatly underneath, and it drops into the interactive loop.
 
 The 54-test boot self-test is CI-only: `test.sh` assembles with
@@ -252,7 +252,7 @@ PAUSE                                  \ let it run
 
 | Region | Use |
 |---|---|
-| `$0800`– | code, then the dictionary (grows up from `DICT_END`, just past the last static header — 23,522 B of room up to `$8000`) |
+| `$0800`– | code, then the dictionary (grows up from `DICT_END`, just past the last static header — 22,647 B of room up to `$8000`) |
 | `$0400` | editor line scratch (`EDLINEBUF`) |
 | `$0500` | text input buffer (`TIB`) |
 | `$0200` | Forth return stack (grows up) |

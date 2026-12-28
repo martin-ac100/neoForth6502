@@ -12,9 +12,9 @@ Neo6502 kernel exclusively through its documented API ports (`$FF00`–`$FF04`).
 logo, startup banner (`N BYTES FREE` = the dictionary's growth room below the
 editor text store), and the REPL prompt.*
 
-Everything lives in a single source file — `forth/forth.asm` (~7,700 lines):
+Everything lives in a single source file — `forth/forth.asm` (9,033 lines):
 dictionary, compiler, interpreter, screen-editor integration, file I/O,
-graphics/sprite/sound primitives, cooperative multitasking, and a 51-test
+graphics/sprite/sound primitives, cooperative multitasking, and a 54-test
 headless boot self-test (CI build only — see *Self-test*).
 
 ## Repository layout
@@ -39,7 +39,7 @@ cd forth
 ./make_hw.sh  # real hardware: wrap the image for the Neo6502/Neo6502PC
 ```
 
-`test.sh` assembles with `-D TESTBOOT=1` (the 51-test boot self-test is
+`test.sh` assembles with `-D TESTBOOT=1` (the 54-test boot self-test is
 compiled in and run) and symbols (`--labels forth.lbl --vice-labels
 --map forth.map`), boots the image cold at `$0800` with dummy SDL drivers and
 a fresh temporary storage directory, and requires exit code 124 (the machine
@@ -121,13 +121,13 @@ stripes), and below it the banner:
 
 followed by a blank line, so the `> ` prompt starts neatly underneath
 (N is the dictionary's growth room below the `$8000` editor text store —
-23,522 bytes at boot). The production build (`run.sh`/`make_hw.sh`,
+22,647 bytes at boot). The production build (`run.sh`/`make_hw.sh`,
 `-D TESTBOOT=0`) goes straight from init to this: no self-test at boot.
-The 51-test self-test runs only in the CI build (`test.sh`,
+The 54-test self-test runs only in the CI build (`test.sh`,
 `-D TESTBOOT=1`); there its report (including the `PASS` banner) goes only
 to the kernel debug port — the serial line on hardware, stderr in the
 emulator — never to the video console, and the banner's second line gains
-a `51/51 TESTS OK -- ` prefix. In the test build, if the self-test fails,
+a `54/54 TESTS OK -- ` prefix. In the test build, if the self-test fails,
 the console shows `FORTH SELF-TEST: FAIL` instead of the logo and the
 machine halts, so a missing logo is itself the failure signal. (The
 emulator also prints its own file/editor traces — `FIS*`/`ED:` lines — to
@@ -143,7 +143,7 @@ entry ($0800):  sei / cld / SP = $FF
            →  TESTBOOT?      CI build (-D TESTBOOT=1) only — the
            │                 production build (-D TESTBOOT=0) skips
            │                 straight to the video startup:
-           │                 SELF_TEST — 51 tests, results on the
+           │                 SELF_TEST — 54 tests, results on the
            │                 debug port; on PASS DP/LAST and
            │                 FIRST_TASK/CUR_TASK are reset to boot
            │                 state so the REPL starts clean; on FAIL:
@@ -154,7 +154,7 @@ entry ($0800):  sei / cld / SP = $FF
                        bytecode table), then the banner:
                        "NEO6502 FORTH ..." / "N BYTES FREE -- TYPE
                        WORDS" (N = $8000 - HERE; the TESTBOOT build
-                       prefixes "51/51 TESTS OK -- ")
+                       prefixes "54/54 TESTS OK -- ")
                        → main_loop (PROMPT / READ_LINE / EXEC_LINE)
 ```
 
@@ -208,6 +208,8 @@ code-field address (CFA) points at its body, and bodies are threaded code.
 - `VARIABLE name` defines a word whose code field pushes the address of a
   2-byte cell; `@`/`!` access it. `!` is ANS-standard `( value addr -- )`
   — the value goes deeper, the address ends up on top: `V @ 1 + V !`.
+  `value CONST name` defines a word whose code field (`jsr DOCONST`)
+  pushes the stored 2-byte constant value instead.
 
 ### Memory map
 
@@ -223,7 +225,7 @@ code-field address (CFA) points at its body, and bodies are threaded code.
 | `$0500`–`$05FF` | text input buffer (TIB) |
 | `$0600`–`$06FF` | file-I/O + editor scratch (save header `HDRBUF`, editor state); `$0640`– free (the old `WRDBUF` is gone — `WORDS` streams, and the test list is built at `$A000` through a 16-bit pointer) |
 | `$0800`– | code, then the static dictionary; `DICT_END` just past the last header |
-| `$0800`+DP↑ | runtime dictionary (`HERE`/`ALLOT`, `VARIABLE`, colon bodies, task TCBs) — grows up to `$8000` (23,522 B of room) |
+| `$0800`+DP↑ | runtime dictionary (`HERE`/`ALLOT`, `VARIABLE`, colon bodies, task TCBs) — grows up to `$8000` (22,647 B of room) |
 | `$8000`– | editor text store (grows up; keep clear of the dictionary) |
 | `$A000` | `WBSDAT` — WORDS_BUILD self-test list (~800 B, test build only) |
 | `$BFF0`↓ | data stack (`DATASTK`, grows down) |
@@ -345,7 +347,7 @@ the handshake, the store operations and `ED_RUN` (T48) directly.
 
 ## Self-test
 
-The 51 tests run at boot **only in the CI build** (`test.sh`,
+The 54 tests run at boot **only in the CI build** (`test.sh`,
 `-D TESTBOOT=1`); the production build (`run.sh`/`make_hw.sh`,
 `-D TESTBOOT=0`) skips them and boots straight to the REPL. In the test
 build they run headlessly and report on the debug port
@@ -403,6 +405,18 @@ against the live line and `SPAWN` the word — and the definition must still
 work when run a **second** time (the tick compiles as an xt literal, so
 each execution pushes a fresh one; a compile-time push would underflow on
 the second run), and a top-level `[` must be a no-op around a sentinel.
+T52 pins the string words `."` and `S"` in both modes: in interpret mode
+`."` must advance past the closing quote so the following word still
+parses, and in compile mode it stores the string bytes with a
+`[W_DQPRINT]` entry so the following literal still runs when the
+definition executes; `S"` (interpret) pushes `addr` deeper and `len` on
+top, with the bytes in the `$C000` buffer (not the TIB, so they survive
+the next line's overwrite), and in compile mode stores the string at
+`DP` behind a `[W_SQPRINT]` entry. T53 pins `.S`: it must leave the
+stack unchanged (TOS, DSP and the NOS cell checked) on a multi-item,
+empty, single-item, `-32768` and 12-deep stack, and when compiled
+(`: SHOW .S ;`). T54 pins `CONST`: `4660 CONST T54C` defines `T54C`,
+`FIND` locates it, and executing it pushes 4660 (`$1234`).
 
 Hard-won lessons are encoded in the test suite itself:
 
@@ -459,8 +473,8 @@ Hard-won lessons are encoded in the test suite itself:
   deeper and the target address on top (`( x addr -- )`, `( c addr -- )`,
   `( prio task_addr -- )`, `( sem_addr task_addr -- )`).
 - 16-bit cells only; no double-number arithmetic.
-- `DO…LOOP` has no `+LOOP`, `LEAVE`; no quoted literals (`'` returns an xt
-  but there is no `[']`/`POSTPONE`).
+- `DO…LOOP` has no `+LOOP`, `LEAVE`; `'` returns an xt at top level, but
+  there is no `[']`/`POSTPONE`.
 - The scheduler busy-waits (no sleep/power-management call); `MS?` is a
   non-blocking 16-bit millisecond query.
 - Names are upper-cased and limited to 63 characters.
