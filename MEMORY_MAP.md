@@ -35,27 +35,29 @@ mode never goes there either way.
 ║$0400-$04FF  NAMBUFB + EDLINEBUF (editor line scratch)                          ║
 ║$0500-$05FF  TIBBASE (terminal input buffer)                                    ║
 ║$0600-$06FF  HDRBUF, FMODE/FERR, EDLCNT/EDLINENO/EDLEN/EDFOUND/EDCNT            ║
-║$0700-$07FF  free                                                               ║
-╠═══════════════════ FORTH IMAGE  ($0800-$2788)  —  8,073 B ═════════════════════╣
+║$0700-$07FF  FILES browser state (FBCOUNT/FBSEL/... FBNAMEBUF $0780)           ║
+╠═══════════════════ FORTH IMAGE  ($0800-$2F9C)  —  10,141 B ═══════════════════╣
 ║$0800        entry — FORTHBOOT.neo image starts                                 ║
 ║              code: interpreter, primitives, editor, scheduler,                 ║
 ║              kernel-API wrappers (CI build adds the self-test)                 ║
-║$23B9        RDLDEF                                                             ║
-║$23D4        SPAWNDEF                                                           ║
-║$23E9-$247B  LOGO_DATA (147 B logo bytecode table)                              ║
-║$247C-$24E7  MAIN_TCB (108 B boot-task control block)                           ║
-║$24E8-$2782  static dictionary → LAST_WORD (H_RBRACK $276E)                     ║
-║$2789        DICT_END = image end                                               ║
+║$2BC3        RDLDEF                                                             ║
+║$2BDE        SPAWNDEF                                                           ║
+║$2BF3-$2C85  LOGO_DATA (147 B logo bytecode table)                              ║
+║$2C86-$2D0D  MAIN_TCB (108 B boot-task control block)                           ║
+║$2D0E-$2F92  static dictionary → LAST_WORD (H_FILES $2F93)                      ║
+║$2F9D        DICT_END = image end                                               ║
 ╠════════════════════════════════════════════════════════════════════════════════╣
-║$2789-$7FFF  FREE dictionary growth room — 22,647 B  <-- banner N               ║
+║$2F9D-$7FFF  FREE dictionary growth room — 20,579 B  <-- banner N               ║
 ║              (LOAD refuses DP >= $8000)                                        ║
 ║$8000-...    EDTXTBASE: editor text store, [len][chars...] lines, UP            ║
-║$A000-~$A320 WBSDAT: WORDS_BUILD list (~800 B)                     [test]       ║
-║$A321-$BFEF  free RAM (~6 KB, between WBSDAT and the data stack)                ║
+║$A000-$A8FF  FBENT: FILES entry table (64 × 36 B)                             ║
+║              (WBSDAT: WORDS_BUILD list, ~800 B, also here      [test]       ║
+║               during the boot self-test — never concurrently)                   ║
+║$A901-$BFEF  free RAM (~6 KB, between FBENT/WBSDAT and the data stack)         ║
 ║$BFF0        DATASTK top — data stack grows DOWN from here (toward              ║
 ║              the image; collision only after ~20K entries)                     ║
-║$C000-$FBFF  INCRED: INCLUDE buffer — whole text file read here (15,360 B,      ║
-║              below the kernel; above the data stack)                           ║
+║$C000-$FBFF  INCRED: INCLUDE / FILES-preview buffer — whole text file      ║
+║              read here (15,360 B, below the kernel; above the data stack)      ║
 ║$FC00-$FEFF  kernel / unused                                                    ║
 ╠════════════════════════════════════════════════════════════════════════════════╣
 ║$FF00-$FF04  kernel API mailbox: COMMAND, FUNCTION, ERROR, STATUS,              ║
@@ -81,19 +83,19 @@ invisible to `API_ERROR` yet obvious in a framebuffer read.
 
 ## Growth directions at a glance
 
-- Dictionary: grows **up** from `DICT_END` ($2789) toward the editor store —
-  22,647 B of room up to `EDTXTBASE` ($8000); `LOAD` refuses DP >= $8000.
+- Dictionary: grows **up** from `DICT_END` ($2F9D) toward the editor store —
+  20,579 B of room up to `EDTXTBASE` ($8000); `LOAD` refuses DP >= $8000.
 - Editor text store: starts at `EDTXTBASE` ($8000), grows **up**.
 - `WBSDAT` (WORDS_BUILD scratch list, self-test only): from $A000 up.
 - Data stack: top at `DATASTK` ($BFF0), grows **down**.
 - Forth return stack: base at `RETBASE` ($0200), grows **up** (256 B).
 - 6502 hardware stack: SP starts at $FF, grows **down** through $0100-$01FF.
 
-In interactive mode everything between $2789 and $BFF0 is effectively one
+In interactive mode everything between $2F9D and $BFF0 is effectively one
 growable pool: dictionary up, editor store up, data stack down.
 
-_Figures above are for the production build (`-D TESTBOOT=0`): image 8,073 B,
-`DICT_END` $2789, banner free 22,647 B — the 54-test self-test is assembled
+_Figures above are for the production build (`-D TESTBOOT=0`): image 10,141 B,
+`DICT_END` $2F9D, banner free 20,579 B — the 55-test self-test is assembled
 OUT of it entirely. The CI build (`-D TESTBOOT=1`) adds the self-test (code,
-helpers, messages, data): 19,056 B, `DICT_END` $5270, free 11,664 B. Exact
+helpers, messages, data): 21,316 B, `DICT_END` $5B44, free 9,404 B. Exact
 image size and free-room figures shift with any code change._

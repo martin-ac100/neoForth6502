@@ -18,11 +18,11 @@
 ;
 ; Build & test (from the forth/ directory):
 ;   ./run.sh     assemble + run in the emulator (window)
-;   ./test.sh    headless CI build: -D TESTBOOT=1, runs the 54-test
+;   ./test.sh    headless CI build: -D TESTBOOT=1, runs the 55-test
 ;                boot self-test (debug port -> stderr)
 ;   ./make_hw.sh real-hardware image (FORTHBOOT.neo)
 ; TESTBOOT selects the boot path: =1 (CI) assembles in and runs the
-; 54-test boot self-test; =0 (production: run.sh, make_hw.sh) assembles
+; 55-test boot self-test; =0 (production: run.sh, make_hw.sh) assembles
 ; the self-test -- code, helpers, messages and data -- OUT entirely and
 ; boots straight to logo + banner + REPL. 64tass has no "is-defined"
 ; test, so TESTBOOT must always be passed with -D (a bare
@@ -248,6 +248,10 @@ FN_FILE_CLOSE = $05                         ; 3,5 close channel
 FN_FILE_READ  = $08                         ; 3,8 read from channel
 FN_FILE_WRITE = $09                         ; 3,9 write to channel
 FN_FILE_SIZE  = $0A                         ; 3,10 file size (u32 -> params 1-4)
+FN_DIR_OPEN   = $11                         ; 3,17 open directory (params 0,1 = [len][name] ptr)
+FN_DIR_READ   = $12                         ; 3,18 read directory entry (params 0,1 = name buffer ptr; 2..5 = size, 6 = attrib, bit0 = directory)
+FN_DIR_CLOSE  = $13                         ; 3,19 close directory
+FN_CON_SIZE   = $09                         ; 2,9 screen size in chars (params 0 = width, 1 = height)
 
 FCHAN         = $01                         ; channel used by SAVE/LOAD
 
@@ -290,6 +294,33 @@ INENDH  = $0314
 HDRBUF        = $0600
 FMODE         = $0604                       ; open mode for F_OPEN
 FERR          = $0605                       ; last API error code
+
+; FILES (file browser) state -- free RAM $0700-$07FF, between the
+; file/editor scratch above and the code at $0800. The entry table
+; lives at FBENT ($A000: test-build WORDS_BUILD also uses $A000, but
+; only during the boot self-test, never concurrently) and the preview
+; text in INCRED ($C000, same cap as INCLUDE).
+FBENT         = $A000                       ; [len][name..32][size:2][attrib], stride 36, max 64 entries
+FBNAMEBUF     = $0780                       ; ReadDir scratch: [len][name]
+FBCOUNT       = $0700                       ; number of entries scanned
+FBSEL         = $0701                       ; selected entry index
+FBTOP         = $0702                       ; first visible list index
+FBPV          = $0703                       ; first visible preview line
+FBWIDTH       = $0704                       ; console width in chars
+FBHEIGHT      = $0705                       ; console height in chars
+FBLW          = $0706                       ; left pane width (divider column)
+FBPVW         = $0707                       ; preview pane width
+FBSVL         = $0708                       ; saved IPL/IPH for FB_ACTION
+FBSVH         = $0709
+FBLOADED      = $070A                       ; 1 = preview buffer holds FBSEL
+FB_TMP        = $070B                       ; scratch byte
+FB_I          = $070C                       ; list row index
+FB_R          = $070D                       ; current screen row
+FB_ENDL       = $070E                       ; preview region end (16-bit)
+FB_ENDH       = $070F
+FB_CNT        = $0710                       ; scratch counter
+FB_VIS        = $0711                       ; visible list rows (HEIGHT-2)
+FB_ACT        = $0713                       ; FB_ACTION: 0 = INCLUDE, 1 = LOAD
 
 ;---------------------------------------------------------------;
 ; Screen editor API (group 13) -- callback state machine.        ;
@@ -411,7 +442,7 @@ entry:
 .endif
         jsr     FORTH_INIT
 .if TESTBOOT
-        ; CI build (-D TESTBOOT=1): run the 54-test boot self-test.
+        ; CI build (-D TESTBOOT=1): run the 55-test boot self-test.
         ; On PASS, st_pp_done wipes the console, draws the logo band
         ; and prints the banner; a FAIL halts at boot_fail.
         lda     #'2'
@@ -974,8 +1005,8 @@ pdec_ploop:
 ; BANNER: startup message on the video console, printed by STARTUP_VIDEO
 ; right after the logo and the cursor park:
 ;   NEO6502 FORTH  (65C02 DTC + MULTITASKING)
-;   [54/54 TESTS OK -- ]N BYTES FREE -- TYPE WORDS
-;   (the "54/54 TESTS OK -- " prefix appears only in the CI build,
+;   [55/55 TESTS OK -- ]N BYTES FREE -- TYPE WORDS
+;   (the "55/55 TESTS OK -- " prefix appears only in the CI build,
 ;   -D TESTBOOT=1; the blank line lets the > prompt start neatly)
 ; N = EDTXTBASE - DP: the runtime dictionary's growth room below the
 ; $8000 editor text store (LOAD enforces the same bound).
@@ -992,7 +1023,7 @@ bn_c1:
         jsr     WriteCharacter
         ldx     #0
 .if TESTBOOT
-bn_l2:                            ; "54/54 TESTS OK -- " prefix (CI only)
+bn_l2:                            ; "55/55 TESTS OK -- " prefix (CI only)
         lda     BNR2_MSG,X
         beq     bn_num
         jsr     WriteCharacter
@@ -1030,7 +1061,7 @@ BNR1_MSG:
         .byte 0
 .if TESTBOOT
 BNR2_MSG:
-        .text "54/54 TESTS OK -- "
+        .text "55/55 TESTS OK -- "
         .byte 0
 .endif
 BNR3_MSG:
@@ -4044,6 +4075,1013 @@ incl_trunc:
         lda     INCSVH
         sta     IPH
         jmp     NEXT
+
+;***************************************************************
+; FILES ( -- ): interactive two-pane file browser over the
+; storage directory (kernel group 3, directory enumeration
+; 3,17/3,18/3,19). Left pane: the file listing; right pane: a
+; preview of the selected file's text (read into INCRED, same
+; $3C00 cap as INCLUDE). Keys:
+;   UP / DOWN (or K / J)  move the selection (preview reloads)
+;   PGUP / PGDN            scroll the preview
+;   HOME / END             first / last entry
+;   ENTER / I              INCLUDE the selected file
+;   L                      LOAD the selected file
+;   Q                      quit back to the REPL
+; Directories are listed (marked '/') but have no preview and
+; cannot be included/loaded -- the browser works on the current
+; storage directory only and never changes it. INCLUDE/LOAD are
+; reused by building a synthetic "INCLUDE name" / "LOAD name"
+; line in the TIB and running it through EXEC_LINE, so all of
+; INCLUDE's nest-guard / rollback / error behaviour applies.
+; The key poll is a native loop (like the editor's GETKEY), so
+; background tasks do not run while browsing.
+;***************************************************************
+
+W_FILES:
+        jsr     FB_MAIN
+        jmp     NEXT
+
+; FB_MAIN: rts-style entry. Query the screen size, scan the
+; directory, draw, then poll keys until Q.
+FB_MAIN:
+        lda     #FN_CON_SIZE
+        sta     API_FUNCTION
+        lda     #GRP_CONSOLE
+        sta     API_COMMAND
+        jsr     WaitMessage
+        lda     API_ERROR
+        bne     fb_defsize
+        lda     API_PARAMS+0
+        cmp     #20
+        bcc     fb_defsize
+        cmp     #81
+        bcs     fb_defsize
+        sta     FBWIDTH
+        lda     API_PARAMS+1
+        cmp     #5
+        bcc     fb_defsize
+        sta     FBHEIGHT
+        bra     fb_sizeset
+fb_defsize:
+        lda     #53
+        sta     FBWIDTH
+        lda     #30
+        sta     FBHEIGHT
+fb_sizeset:
+        lda     FBWIDTH
+        lsr     a
+        sta     FBLW                       ; divider column
+        lda     FBWIDTH
+        sec
+        sbc     FBLW
+        dec     a
+        sta     FBPVW                      ; preview width
+        lda     FBHEIGHT
+        sec
+        sbc     #2
+        sta     FB_VIS                     ; content rows
+        jsr     FB_SCAN
+        stz     FBSEL
+        stz     FBTOP
+        stz     FBPV
+        stz     FBLOADED
+        jsr     FB_DRAW
+fb_keyloop:
+        jsr     FB_POLL
+        beq     fb_keyloop                 ; no key yet
+        cmp     #$17                       ; UP
+        beq     fb_t_up
+        cmp     #$13                       ; DOWN
+        beq     fb_t_dn
+        cmp     #'j'
+        beq     fb_t_dn
+        cmp     #'J'
+        beq     fb_t_dn
+        cmp     #'k'
+        beq     fb_t_up
+        cmp     #'K'
+        beq     fb_t_up
+        cmp     #$12                       ; PGUP
+        beq     fb_t_pup
+        cmp     #$06                       ; PGDN
+        beq     fb_t_pdn
+        cmp     #$14                       ; HOME
+        beq     fb_t_home
+        cmp     #$07                       ; END
+        beq     fb_t_end
+        cmp     #$0D                       ; ENTER: INCLUDE
+        beq     fb_t_inc
+        cmp     #'i'
+        beq     fb_t_inc
+        cmp     #'I'
+        beq     fb_t_inc
+        cmp     #'l'
+        beq     fb_t_load
+        cmp     #'L'
+        beq     fb_t_load
+        cmp     #'q'
+        beq     fb_t_quit
+        cmp     #'Q'
+        beq     fb_t_quit
+        jmp     fb_keyloop
+; trampolines: the handlers sit past branch range from the dispatch
+fb_t_up:   jmp     fb_up
+fb_t_dn:   jmp     fb_dn
+fb_t_pup:  jmp     fb_pup
+fb_t_pdn:  jmp     fb_pdn
+fb_t_home: jmp     fb_home
+fb_t_end:  jmp     fb_end
+fb_t_inc:  jmp     fb_inc
+fb_t_load: jmp     fb_load
+fb_t_quit: jmp     fb_quit
+fb_t_loop: jmp     fb_keyloop
+fb_up:
+        lda     FBSEL
+        beq     fb_t_loop                  ; already at top
+        dec     FBSEL
+        stz     FBPV
+        stz     FBLOADED
+        lda     FBSEL
+        cmp     FBTOP
+        bcs     fb_up_draw                 ; sel >= top: window ok
+        sta     FBTOP
+fb_up_draw:
+        jsr     FB_DRAW
+        jmp     fb_keyloop
+fb_dn:
+        clc
+        lda     FBSEL
+        adc     #1
+        cmp     FBCOUNT
+        bcs     fb_t_loop                  ; already at last entry
+        inc     FBSEL
+        stz     FBPV
+        stz     FBLOADED
+        sec
+        lda     FBSEL
+        sbc     FB_VIS
+        sta     FB_TMP
+        inc     FB_TMP                     ; top needed if sel is past window
+        lda     FBTOP
+        cmp     FB_TMP
+        bcs     fb_dn_draw                 ; top >= needed: window ok
+        lda     FB_TMP
+        sta     FBTOP
+fb_dn_draw:
+        jsr     FB_DRAW
+        jmp     fb_keyloop
+fb_pup:
+        lda     FBPV
+        beq     fb_t_loop
+        dec     FBPV
+        jsr     FB_DRAW
+        jmp     fb_keyloop
+fb_pdn:
+        inc     FBPV
+        jsr     FB_DRAW
+        jmp     fb_keyloop
+fb_home:
+        stz     FBSEL
+        stz     FBTOP
+        stz     FBPV
+        stz     FBLOADED
+        jsr     FB_DRAW
+        jmp     fb_keyloop
+fb_end:
+        lda     FBCOUNT
+        beq     fb_end_t
+        bra     fb_end_main
+fb_end_t: jmp     fb_keyloop
+fb_end_main:
+        dec     a
+        sta     FBSEL
+        stz     FBPV
+        stz     FBLOADED
+        sec
+        lda     FBSEL
+        sbc     FB_VIS
+        sta     FB_TMP
+        inc     FB_TMP
+        lda     FBTOP
+        cmp     FB_TMP
+        bcs     fb_end_draw
+        lda     FB_TMP
+        sta     FBTOP
+fb_end_draw:
+        jsr     FB_DRAW
+        jmp     fb_keyloop
+fb_inc:
+        lda     #0
+        jsr     FB_ACTION
+        jmp     fb_keyloop
+fb_load:
+        lda     #1
+        jsr     FB_ACTION
+        jmp     fb_keyloop
+fb_quit:
+        lda     #7
+        sta     API_PARAMS+0
+        stz     API_PARAMS+1
+        lda     #FN_CON_FB
+        sta     API_FUNCTION
+        lda     #GRP_CONSOLE
+        sta     API_COMMAND
+        jsr     WaitMessage
+        lda     #FN_CON_CLR
+        sta     API_FUNCTION
+        lda     #GRP_CONSOLE
+        sta     API_COMMAND
+        jsr     WaitMessage
+        rts
+
+; FB_POLL: A = next key code, 0 when the queue is empty.
+FB_POLL:
+        stz     API_PARAMS
+        lda     #FN_CON_KEY
+        sta     API_FUNCTION
+        lda     #GRP_CONSOLE
+        sta     API_COMMAND
+        jsr     WaitMessage
+        lda     API_PARAMS
+        ldx     #200                       ; brief pause between polls
+fb_poll_wait:
+        dex
+        bne     fb_poll_wait
+        rts
+
+; FB_ACTION: A = 0 (INCLUDE) or 1 (LOAD). Builds a synthetic
+; "INCLUDE name" / "LOAD name" line in the TIB and runs it
+; through EXEC_LINE, then redraws. Refused for empty listings,
+; directories and while compiling.
+FB_ACTION:
+        sta     FB_ACT
+        lda     FBCOUNT
+        beq     fb_act_t1
+        lda     STATE
+        bne     fb_act_t1
+        bra     fb_act_main
+fb_act_t1: jmp     fb_act_done
+fb_act_main:
+        lda     FBSEL
+        jsr     FB_ENTRY_PTR               ; SCRPTL/H = record
+        ldy     #35
+        lda     (SCRPTL),Y
+        and     #1
+        bne     fb_act_t1                  ; directory
+        lda     FB_ACT
+        bne     fb_act_load
+        lda     #<FB_INC_STR
+        sta     SCR1
+        lda     #>FB_INC_STR
+        sta     SCR2
+        bra     fb_act_verb
+fb_act_load:
+        lda     #<FB_LOAD_STR
+        sta     SCR1
+        lda     #>FB_LOAD_STR
+        sta     SCR2
+fb_act_verb:
+        ldx     #1                         ; TIB position
+        ldy     #0
+fb_act_verb_loop:
+        lda     (SCR1),Y
+        beq     fb_act_name
+        sta     TIBBASE,X
+        inx
+        inc     SCR1
+        bne     fb_act_verb_loop
+        inc     SCR2
+        jmp     fb_act_verb_loop
+fb_act_name:
+        lda     FBSEL
+        jsr     FB_ENTRY_PTR               ; SCRPTL/H = record
+        ldy     #0
+        lda     (SCRPTL),Y                 ; name length
+        sta     FB_TMP
+        iny
+fb_act_name_loop:
+        lda     FB_TMP
+        beq     fb_act_run
+        lda     (SCRPTL),Y
+        sta     TIBBASE,X
+        inx
+        iny
+        dec     FB_TMP
+        jmp     fb_act_name_loop
+fb_act_run:
+        dex
+        stx     TIBBASE                    ; TIB[0] = length
+        lda     #1
+        sta     INOFF
+        lda     IPL                        ; save the caller's thread
+        sta     FBSVL                      ; pointer: EXEC_LINE resets
+        lda     IPH                        ; IPL/IPH to the trampoline
+        sta     FBSVH
+        jsr     EXEC_LINE
+        lda     FBSVL
+        sta     IPL
+        lda     FBSVH
+        sta     IPH
+        stz     FBLOADED                   ; INCLUDE used $C000
+        stz     FBPV
+        jsr     FB_DRAW
+fb_act_done:
+        rts
+
+; FB_SCAN: enumerate "." into the entry table at FBENT.
+; Skips "." / ".."; names capped at 31 chars; max 64 entries.
+FB_SCAN:
+        stz     FBCOUNT
+        lda     #<FBDOT
+        sta     API_PARAMS+0
+        lda     #>FBDOT
+        sta     API_PARAMS+1
+        lda     #FN_DIR_OPEN
+        jsr     FIO_TRIGGER
+        lda     API_ERROR
+        bne     fb_scan_t1                 ; no directory: empty list
+        bra     fb_scan_loop
+fb_scan_t1: jmp     fb_scan_done
+fb_scan_loop:
+        lda     FBCOUNT
+        cmp     #64
+        bcs     fb_scan_t2
+        bra     fb_scan_rd
+fb_scan_t2: jmp     fb_scan_close
+fb_scan_rd:
+        lda     #32                        ; buffer capacity: DSPSetStdString
+        sta     FBNAMEBUF                  ; caps the returned length at
+                                           ; the pre-set length byte
+        lda     #<FBNAMEBUF
+        sta     API_PARAMS+0
+        lda     #>FBNAMEBUF
+        sta     API_PARAMS+1
+        lda     #FN_DIR_READ
+        jsr     FIO_TRIGGER
+        lda     API_ERROR
+        bne     fb_scan_close              ; end of directory
+        lda     FBNAMEBUF
+        beq     fb_scan_loop               ; empty name: skip
+        cmp     #1
+        beq     fb_scan_dot1
+        cmp     #2
+        beq     fb_scan_dot2
+        bra     fb_scan_store
+fb_scan_dot1:
+        lda     FBNAMEBUF+1
+        cmp     #'.'
+        beq     fb_scan_loop
+        bra     fb_scan_store
+fb_scan_dot2:
+        lda     FBNAMEBUF+1
+        cmp     #'.'
+        bne     fb_scan_store
+        lda     FBNAMEBUF+2
+        cmp     #'.'
+        beq     fb_scan_loop
+fb_scan_store:
+        lda     FBCOUNT
+        jsr     FB_ENTRY_PTR               ; SCRPTL/H = record
+        lda     FBNAMEBUF
+        cmp     #31
+        bcc     fb_scan_lenok
+        lda     #31
+fb_scan_lenok:
+        ldy     #0
+        sta     (SCRPTL),Y                 ; length (capped)
+        sta     FB_TMP
+        ldy     #1
+fb_scan_copy:
+        lda     FB_TMP
+        beq     fb_scan_meta
+        lda     FBNAMEBUF,Y
+        sta     (SCRPTL),Y
+        iny
+        dec     FB_TMP
+        jmp     fb_scan_copy
+fb_scan_meta:
+        ldy     #33
+        lda     API_PARAMS+2               ; size low
+        sta     (SCRPTL),Y
+        iny
+        lda     API_PARAMS+3               ; size high
+        sta     (SCRPTL),Y
+        iny
+        lda     API_PARAMS+6               ; attrib (bit0 = directory)
+        sta     (SCRPTL),Y
+        inc     FBCOUNT
+        jmp     fb_scan_loop
+fb_scan_close:
+        lda     #FN_DIR_CLOSE
+        jsr     FIO_TRIGGER
+fb_scan_done:
+        rts
+
+; FB_ENTRY_PTR: A = entry index -> SCRPTL/H = FBENT + A*36.
+FB_ENTRY_PTR:
+        sta     FB_TMP
+        lda     #<FBENT
+        sta     SCRPTL
+        lda     #>FBENT
+        sta     SCRPTH
+fb_ep_loop:
+        lda     FB_TMP
+        beq     fb_ep_done
+        clc
+        lda     SCRPTL
+        adc     #36
+        sta     SCRPTL
+        lda     SCRPTH
+        adc     #0
+        sta     SCRPTH
+        dec     FB_TMP
+        jmp     fb_ep_loop
+fb_ep_done:
+        rts
+
+; FB_LOADPV: read the selected file into INCRED ($C000),
+; FB_ENDL/H = end pointer. Directories / failures leave an
+; empty preview. Sets FBLOADED = 1.
+FB_LOADPV:
+        lda     FBCOUNT
+        beq     fb_pv_t1
+        lda     FBSEL
+        jsr     FB_ENTRY_PTR
+        ldy     #35
+        lda     (SCRPTL),Y
+        and     #1
+        bne     fb_pv_t1                   ; directory: no preview
+        bra     fb_pv_name0
+fb_pv_t1: jmp     fb_pv_empty
+fb_pv_name0:
+        ldy     #0
+        lda     (SCRPTL),Y                 ; name length
+        sta     NAMBUF
+        sta     FB_TMP
+        iny
+fb_pv_name:
+        lda     FB_TMP
+        beq     fb_pv_open
+        lda     (SCRPTL),Y
+        sta     NAMBUF,Y
+        iny
+        dec     FB_TMP
+        jmp     fb_pv_name
+fb_pv_open:
+        lda     #0
+        sta     FMODE
+        jsr     F_OPEN
+        lda     FERR
+        bne     fb_pv_empty                ; open failed: no close
+        lda     #FCHAN
+        sta     API_PARAMS+0
+        lda     #FN_FILE_SIZE
+        jsr     FIO_TRIGGER
+        lda     API_ERROR
+        bne     fb_pv_close_empty
+        lda     API_PARAMS+3
+        ora     API_PARAMS+4
+        bne     fb_pv_close_empty          ; size >= $10000
+        lda     API_PARAMS+2
+        cmp     #>INCCAP
+        bcc     fb_pv_read
+        bne     fb_pv_close_empty
+        lda     API_PARAMS+1
+        bne     fb_pv_close_empty          ; size > $3C00
+fb_pv_read:
+        lda     API_PARAMS+1
+        sta     API_PARAMS+3
+        lda     API_PARAMS+2
+        sta     API_PARAMS+4
+        lda     #<INCRED
+        sta     API_PARAMS+1
+        lda     #>INCRED
+        sta     API_PARAMS+2
+        lda     #FCHAN
+        sta     API_PARAMS+0
+        lda     #FN_FILE_READ
+        jsr     FIO_TRIGGER
+        lda     API_ERROR
+        bne     fb_pv_close_empty
+        clc
+        lda     #<INCRED
+        adc     API_PARAMS+3
+        sta     FB_ENDL
+        lda     #>INCRED
+        adc     API_PARAMS+4
+        sta     FB_ENDH
+        jsr     F_CLOSE
+        lda     #1
+        sta     FBLOADED
+        stz     FBPV
+        rts
+fb_pv_close_empty:
+        jsr     F_CLOSE
+fb_pv_empty:
+        lda     #<INCRED
+        sta     FB_ENDL
+        lda     #>INCRED
+        sta     FB_ENDH
+        lda     #1
+        sta     FBLOADED
+        stz     FBPV
+        rts
+
+; FB_ATEND: SCRPTL/H vs FB_ENDL/H -> C = 1 if pointer >= end.
+FB_ATEND:
+        lda     SCRPTH
+        cmp     FB_ENDH
+        bcc     fb_atend_no
+        bne     fb_atend_yes
+        lda     SCRPTL
+        cmp     FB_ENDL
+        bcc     fb_atend_no
+fb_atend_yes:
+        sec
+        rts
+fb_atend_no:
+        clc
+        rts
+
+; FB_POS: A = x, X = y -> cursor position (2,7).
+FB_POS:
+        sta     API_PARAMS+0
+        txa
+        sta     API_PARAMS+1
+        lda     #FN_CON_POS
+        sta     API_FUNCTION
+        lda     #GRP_CONSOLE
+        sta     API_COMMAND
+        jsr     WaitMessage
+        rts
+
+; FB_FB: A = fg, X = bg -> fore/back colour (2,15).
+FB_FB:
+        sta     API_PARAMS+0
+        txa
+        sta     API_PARAMS+1
+        lda     #FN_CON_FB
+        sta     API_FUNCTION
+        lda     #GRP_CONSOLE
+        sta     API_COMMAND
+        jsr     WaitMessage
+        rts
+
+; FB_PAD: A = count -> that many spaces.
+FB_PAD:
+        sta     FB_TMP
+fb_pad_loop:
+        lda     FB_TMP
+        beq     fb_pad_done
+        lda     #' '
+        jsr     WriteCharacter
+        dec     FB_TMP
+        jmp     fb_pad_loop
+fb_pad_done:
+        rts
+
+; FB_STRW: NUL-terminated string at (SCRPTL), A = max chars.
+FB_STRW:
+        sta     FB_TMP
+        ldy     #0
+fb_strw_loop:
+        lda     FB_TMP
+        beq     fb_strw_done
+        lda     (SCRPTL),Y
+        beq     fb_strw_done
+        jsr     WriteCharacter
+        iny
+        dec     FB_TMP
+        jmp     fb_strw_loop
+fb_strw_done:
+        rts
+
+; FB_DRAW: clear, header, list pane, preview pane, footer.
+FB_DRAW:
+        lda     #FN_CON_CLR
+        sta     API_FUNCTION
+        lda     #GRP_CONSOLE
+        sta     API_COMMAND
+        jsr     WaitMessage
+        lda     #7
+        sta     API_PARAMS+0
+        stz     API_PARAMS+1
+        lda     #FN_CON_FB
+        sta     API_FUNCTION
+        lda     #GRP_CONSOLE
+        sta     API_COMMAND
+        jsr     WaitMessage
+        lda     #3
+        ldx     #0
+        jsr     FB_FB                      ; header: cyan on black
+        lda     #0
+        ldx     #0
+        jsr     FB_POS
+        lda     #<FB_HDR
+        sta     SCRPTL
+        lda     #>FB_HDR
+        sta     SCRPTH
+        lda     #255
+        jsr     FB_STRW
+        lda     FBLW
+        clc
+        adc     #1
+        sta     FB_TMP
+        lda     FB_TMP
+        ldx     #0
+        jsr     FB_POS
+        lda     #<FB_PREV_HDR
+        sta     SCRPTL
+        lda     #>FB_PREV_HDR
+        sta     SCRPTH
+        lda     #255
+        jsr     FB_STRW
+        jsr     FB_DRAW_LIST
+        lda     FBLOADED
+        bne     fb_draw_go
+        jsr     FB_LOADPV
+fb_draw_go:
+        jsr     FB_DRAW_PREV
+        lda     #7
+        ldx     #0
+        jsr     FB_FB                      ; footer: white on black
+        lda     FBHEIGHT
+        sec
+        sbc     #1
+        tax
+        lda     #0
+        jsr     FB_POS
+        lda     #<FB_HELP
+        sta     SCRPTL
+        lda     #>FB_HELP
+        sta     SCRPTH
+        lda     FBWIDTH
+        jsr     FB_STRW
+        rts
+
+; FB_DRAW_LIST: rows 1..HEIGHT-2, selected row inverted.
+FB_DRAW_LIST:
+        lda     FBCOUNT
+        bne     fb_list_rows
+        lda     #0
+        ldx     #1
+        jsr     FB_POS
+        lda     #<FB_NOFILES
+        sta     SCRPTL
+        lda     #>FB_NOFILES
+        sta     SCRPTH
+        lda     #255
+        jsr     FB_STRW
+        rts
+fb_list_rows:
+        lda     FBTOP
+        sta     FB_I
+        lda     #1
+        sta     FB_R
+fb_list_row:
+        lda     FB_I
+        cmp     FBCOUNT
+        bcs     fb_list_t1                 ; past the last entry
+        lda     FBHEIGHT
+        sec
+        sbc     #2
+        cmp     FB_R
+        bcc     fb_list_t1                 ; past the content rows
+        bra     fb_list_body0
+fb_list_t1: jmp     fb_list_done
+fb_list_body0:
+        lda     FB_I
+        cmp     FBSEL
+        bne     fb_list_norm
+        lda     #0
+        ldx     #7
+        jsr     FB_FB                      ; selected: black on white
+        bra     fb_list_body
+fb_list_norm:
+        lda     #7
+        ldx     #0
+        jsr     FB_FB
+fb_list_body:
+        lda     #0
+        ldx     FB_R
+        jsr     FB_POS
+        lda     FB_I
+        cmp     FBSEL
+        bne     fb_list_sp
+        lda     #'>'
+        bra     fb_list_mk
+fb_list_sp:
+        lda     #' '
+fb_list_mk:
+        jsr     WriteCharacter
+        lda     FB_I
+        jsr     FB_ENTRY_PTR
+        ldy     #0
+        lda     (SCRPTL),Y                 ; name length
+        sta     FB_CNT
+        lda     FBLW
+        sec
+        sbc     #2
+        sta     FB_TMP                     ; room for the name
+        ldy     #1
+fb_list_name:
+        lda     FB_CNT
+        beq     fb_list_slash
+        lda     FB_TMP
+        beq     fb_list_slash
+        lda     (SCRPTL),Y
+        jsr     WriteCharacter
+        iny
+        dec     FB_CNT
+        dec     FB_TMP
+        jmp     fb_list_name
+fb_list_slash:
+        ldy     #35
+        lda     (SCRPTL),Y
+        and     #1
+        beq     fb_list_pad
+        lda     FB_TMP
+        beq     fb_list_pad                ; no room for the slash
+        lda     #'/'
+        jsr     WriteCharacter
+        dec     FB_TMP
+fb_list_pad:
+        lda     FB_TMP
+        jsr     FB_PAD                     ; erase the rest of the row
+        lda     FBLW
+        ldx     FB_R
+        jsr     FB_POS
+        lda     #'|'
+        jsr     WriteCharacter
+        inc     FB_I
+        inc     FB_R
+        jmp     fb_list_row
+fb_list_done:
+        rts
+
+; FB_DRAW_PREV: title row 1 (selected name), content rows
+; 2..HEIGHT-2 starting at preview line FBPV.
+FB_DRAW_PREV:
+        lda     FBCOUNT
+        beq     fb_prev_t1
+        bra     fb_prev_main
+fb_prev_t1: jmp     fb_prev_empty
+fb_prev_main:
+        lda     FBSEL
+        jsr     FB_ENTRY_PTR
+        lda     #3
+        ldx     #0
+        jsr     FB_FB                      ; title: cyan on black
+        lda     FBLW
+        clc
+        adc     #1
+        sta     FB_TMP
+        lda     FB_TMP
+        ldx     #1
+        jsr     FB_POS
+        ldy     #0
+        lda     (SCRPTL),Y                 ; name length
+        sta     FB_CNT
+        lda     FBPVW
+        sta     FB_TMP                     ; room for the title
+        ldy     #1
+fb_prev_title:
+        lda     FB_CNT
+        beq     fb_prev_title_end
+        lda     FB_TMP
+        beq     fb_prev_title_end
+        lda     (SCRPTL),Y
+        jsr     WriteCharacter
+        iny
+        dec     FB_CNT
+        dec     FB_TMP
+        jmp     fb_prev_title
+fb_prev_title_end:
+        ldy     #35
+        lda     (SCRPTL),Y
+        and     #1
+        beq     fb_prev_title_pad
+        lda     FB_TMP
+        beq     fb_prev_title_pad
+        lda     #'/'
+        jsr     WriteCharacter
+        dec     FB_TMP
+fb_prev_title_pad:
+        lda     FB_TMP
+        jsr     FB_PAD
+        ldy     #35
+        lda     (SCRPTL),Y
+        and     #1
+        bne     fb_prev_t2                 ; directory: blank content
+        bra     fb_prev_skip0
+fb_prev_t2: jmp     fb_prev_blankall
+fb_prev_skip0:
+        ; skip FBPV lines from the start of the preview buffer
+        lda     #<INCRED
+        sta     SCRPTL
+        lda     #>INCRED
+        sta     SCRPTH
+        lda     FBPV
+        sta     FB_CNT                     ; lines to skip
+fb_prev_skip:
+        lda     FB_CNT
+        beq     fb_prev_rows
+        jsr     FB_ATEND
+        bcs     fb_prev_rows               ; at end: rows stay blank
+        ldy     #0
+        lda     (SCRPTL),Y
+        cmp     #$0D
+        beq     fb_prev_skip_cr
+        cmp     #$0A
+        beq     fb_prev_skip_lf
+        inc     SCRPTL
+        bne     fb_prev_skip
+        inc     SCRPTH
+        jmp     fb_prev_skip
+fb_prev_skip_cr:
+        inc     SCRPTL
+        bne     fb_prev_skip_cr2
+        inc     SCRPTH
+fb_prev_skip_cr2:
+        jsr     FB_ATEND
+        bcs     fb_prev_skip_done
+        ldy     #0
+        lda     (SCRPTL),Y
+        cmp     #$0A
+        bne     fb_prev_skip_done
+        inc     SCRPTL
+        bne     fb_prev_skip_done
+        inc     SCRPTH
+fb_prev_skip_done:
+        dec     FB_CNT
+        jmp     fb_prev_skip
+fb_prev_skip_lf:
+        inc     SCRPTL
+        bne     fb_prev_skip_lf2
+        inc     SCRPTH
+fb_prev_skip_lf2:
+        dec     FB_CNT
+        jmp     fb_prev_skip
+fb_prev_rows:
+        lda     #2
+        sta     FB_R
+fb_prev_row:
+        lda     FBHEIGHT
+        sec
+        sbc     #2
+        cmp     FB_R
+        bcc     fb_prev_t3                 ; past the content rows
+        bra     fb_prev_row0
+fb_prev_t3: jmp     fb_prev_done
+fb_prev_row0:
+        lda     #7
+        ldx     #0
+        jsr     FB_FB                      ; content: white on black
+        lda     FBLW
+        clc
+        adc     #1
+        sta     FB_TMP
+        lda     FB_TMP
+        ldx     FB_R
+        jsr     FB_POS
+        jsr     FB_ATEND
+        bcs     fb_prev_t4
+        bra     fb_prev_char0
+fb_prev_t4: jmp     fb_prev_blankrow
+fb_prev_char0:
+        lda     FBPVW
+        sta     FB_TMP                     ; remaining width
+fb_prev_char:
+        lda     FB_TMP
+        beq     fb_prev_skiprest
+        jsr     FB_ATEND
+        bcs     fb_prev_pad
+        ldy     #0
+        lda     (SCRPTL),Y
+        cmp     #$0D
+        beq     fb_prev_eol
+        cmp     #$0A
+        beq     fb_prev_eol
+        jsr     WriteCharacter
+        dec     FB_TMP
+        inc     SCRPTL
+        bne     fb_prev_char
+        inc     SCRPTH
+        jmp     fb_prev_char
+fb_prev_skiprest:
+        jsr     FB_ATEND
+        bcs     fb_prev_pad
+        ldy     #0
+        lda     (SCRPTL),Y
+        cmp     #$0D
+        beq     fb_prev_eol
+        cmp     #$0A
+        beq     fb_prev_eol
+        inc     SCRPTL
+        bne     fb_prev_skiprest
+        inc     SCRPTH
+        jmp     fb_prev_skiprest
+fb_prev_eol:
+        ldy     #0
+        lda     (SCRPTL),Y
+        cmp     #$0D
+        bne     fb_prev_eol_lf
+        inc     SCRPTL
+        bne     fb_prev_eol_cr2
+        inc     SCRPTH
+fb_prev_eol_cr2:
+        jsr     FB_ATEND
+        bcs     fb_prev_nextrow
+        ldy     #0
+        lda     (SCRPTL),Y
+        cmp     #$0A
+        bne     fb_prev_nextrow
+        inc     SCRPTL
+        bne     fb_prev_nextrow
+        inc     SCRPTH
+        jmp     fb_prev_nextrow
+fb_prev_eol_lf:
+        inc     SCRPTL
+        bne     fb_prev_nextrow
+        inc     SCRPTH
+fb_prev_nextrow:
+        lda     FB_TMP
+        jsr     FB_PAD
+        inc     FB_R
+        jmp     fb_prev_row
+fb_prev_pad:
+        lda     FB_TMP
+        jsr     FB_PAD
+        inc     FB_R
+        jmp     fb_prev_row
+fb_prev_blankrow:
+        lda     FBPVW
+        jsr     FB_PAD
+        inc     FB_R
+        jmp     fb_prev_row
+fb_prev_blankall:
+        lda     #2
+        sta     FB_R
+fb_prev_blank_loop:
+        lda     FBHEIGHT
+        sec
+        sbc     #2
+        cmp     FB_R
+        bcc     fb_prev_done
+        lda     #7
+        ldx     #0
+        jsr     FB_FB
+        lda     FBLW
+        clc
+        adc     #1
+        sta     FB_TMP
+        lda     FB_TMP
+        ldx     FB_R
+        jsr     FB_POS
+        lda     FBPVW
+        jsr     FB_PAD
+        inc     FB_R
+        jmp     fb_prev_blank_loop
+fb_prev_empty:
+        lda     FBLW
+        clc
+        adc     #1
+        sta     FB_TMP
+        lda     FB_TMP
+        ldx     #1
+        jsr     FB_POS
+        lda     #<FB_NOFILES
+        sta     SCRPTL
+        lda     #>FB_NOFILES
+        sta     SCRPTH
+        lda     #255
+        jsr     FB_STRW
+fb_prev_done:
+        rts
+
+; Browser strings (production image; NUL-terminated).
+FB_HDR:
+        .text "FILES"
+        .byte 0
+FB_PREV_HDR:
+        .text "PREVIEW"
+        .byte 0
+FB_NOFILES:
+        .text "(no files)"
+        .byte 0
+FB_HELP:
+        .text "UP/DN move PGUP/PGDN scroll ENTER inc L load Q quit"
+        .byte 0
+FB_INC_STR:
+        .text "INCLUDE "
+        .byte 0
+FB_LOAD_STR:
+        .text "LOAD "
+        .byte 0
+FBDOT:
+        .byte 1
+        .byte '.'
 
 ;***************************************************************
 ; Screen editor (API group 13) -- the word EDIT.
@@ -8002,6 +9040,79 @@ st_t54fail:
         jsr     st_fail
 st_t54done:
 
+        ; --- T55: FILES scan + preview load. Write a fixture, scan
+        ; the directory, find FB55.FS in the entry table, then load
+        ; its preview and check the first bytes in INCRED. ---
+        lda     #55
+        sta     CURTEST
+        STWR    TS_55n, TS_55text, TS_55len
+        FAILJMP st_t55fail
+        jsr     FB_SCAN
+        ldx     #0
+st_t55_find:
+        cpx     FBCOUNT
+        bcs     st_t55_t1                  ; fixture not in the listing
+        txa
+        jsr     FB_ENTRY_PTR               ; SCRPTL/H = record
+        ldy     #0
+        lda     (SCRPTL),Y
+        cmp     #7                         ; "FB55.FS" is 7 chars
+        bne     st_t55_tn
+        bra     st_t55_main
+st_t55_t1: jmp     st_t55fail
+st_t55_tn: jmp     st_t55_next
+st_t55_main:
+        ldy     #1
+        lda     (SCRPTL),Y
+        cmp     #'F'
+        bne     st_t55_next
+        iny
+        lda     (SCRPTL),Y
+        cmp     #'B'
+        bne     st_t55_next
+        iny
+        lda     (SCRPTL),Y
+        cmp     #'5'
+        bne     st_t55_next
+        iny
+        lda     (SCRPTL),Y
+        cmp     #'5'
+        bne     st_t55_next
+        iny
+        lda     (SCRPTL),Y
+        cmp     #'.'
+        bne     st_t55_next
+        iny
+        lda     (SCRPTL),Y
+        cmp     #'F'
+        bne     st_t55_next
+        iny
+        lda     (SCRPTL),Y
+        cmp     #'S'
+        bne     st_t55_next
+        txa
+        sta     FBSEL
+        jsr     FB_LOADPV
+        lda     FBLOADED
+        cmp     #1
+        bne     st_t55fail
+        lda     INCRED
+        cmp     #'F'
+        bne     st_t55fail
+        lda     INCRED+2
+        cmp     #'5'
+        bne     st_t55fail
+        lda     INCRED+3
+        cmp     #'5'
+        bne     st_t55fail
+        bra     st_t55done
+st_t55_next:
+        inx
+        jmp     st_t55_find
+st_t55fail:
+        jsr     st_fail
+st_t55done:
+
         ; --- report ---
         lda     TESTFAIL
         bne     st_rf            ; failures: tramp below (short branch)
@@ -8402,7 +9513,7 @@ TS_words:   .text "WORDS"
 ; T17: exact expected WORDS output (newest first, one leading
 ; space per name, then NUL). Must mirror the DEFW chain below.
 TS_words_exp:
-            .byte $20,$53,$22,$20,$2E,$22,$20,$2E,$53,$20,$5D,$20,$5B
+            .byte $20,$46,$49,$4C,$45,$53,$20,$53,$22,$20,$2E,$22,$20,$2E,$53,$20,$5D,$20,$5B
             .text " SPAWN SEM! PRIO! KEY? NOTE SFX BEEP"
             .text " SND-CH-RESET SND-RESET SPR-HIT SPR-HIDE"
             .text " SPR-SET SPR-RESET ELLIPSE RECT LINE PLOT"
@@ -8730,6 +9841,15 @@ TS_54fetch:  .text "T54C"
 TS_54c:      .text "T54C"
             .byte 0
 
+; T55: FILES fixture (FB55.FS)
+TS_55n:
+            .text "fb55.fs"
+            .byte 0
+TS_55text:
+            .text "FB55 preview line"
+            .byte $0A
+TS_55len = *-TS_55text
+
 ; editor self-test (T12) line contents, copied into EDLINEBUF
 TS_edAB:    .text "AB"
             .byte 0
@@ -9025,8 +10145,9 @@ H_SQUOTE:
         .byte 2|$40                ; immediate; EXEC_LINE intercepts it
         .byte $53, $22            ; name: 'S' '"' (no .text escape for '"')
         .word W_SQUOTE
+H_FILES:   DEFW H_SQUOTE,      5,        W_FILES,   "FILES"
 
-LAST_WORD = H_SQUOTE
+LAST_WORD = H_FILES
 DICT_END  = *
 
 ;***************************************************************

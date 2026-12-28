@@ -14,7 +14,7 @@ editor text store), and the REPL prompt.*
 
 Everything lives in a single source file — `forth/forth.asm` (9,033 lines):
 dictionary, compiler, interpreter, screen-editor integration, file I/O,
-graphics/sprite/sound primitives, cooperative multitasking, and a 54-test
+graphics/sprite/sound primitives, cooperative multitasking, and a 55-test
 headless boot self-test (CI build only — see *Self-test*).
 
 ## Repository layout
@@ -39,7 +39,7 @@ cd forth
 ./make_hw.sh  # real hardware: wrap the image for the Neo6502/Neo6502PC
 ```
 
-`test.sh` assembles with `-D TESTBOOT=1` (the 54-test boot self-test is
+`test.sh` assembles with `-D TESTBOOT=1` (the 55-test boot self-test is
 compiled in and run) and symbols (`--labels forth.lbl --vice-labels
 --map forth.map`), boots the image cold at `$0800` with dummy SDL drivers and
 a fresh temporary storage directory, and requires exit code 124 (the machine
@@ -121,13 +121,13 @@ stripes), and below it the banner:
 
 followed by a blank line, so the `> ` prompt starts neatly underneath
 (N is the dictionary's growth room below the `$8000` editor text store —
-22,647 bytes at boot). The production build (`run.sh`/`make_hw.sh`,
+20,579 bytes at boot). The production build (`run.sh`/`make_hw.sh`,
 `-D TESTBOOT=0`) goes straight from init to this: no self-test at boot.
-The 54-test self-test runs only in the CI build (`test.sh`,
+The 55-test self-test runs only in the CI build (`test.sh`,
 `-D TESTBOOT=1`); there its report (including the `PASS` banner) goes only
 to the kernel debug port — the serial line on hardware, stderr in the
 emulator — never to the video console, and the banner's second line gains
-a `54/54 TESTS OK -- ` prefix. In the test build, if the self-test fails,
+a `55/55 TESTS OK -- ` prefix. In the test build, if the self-test fails,
 the console shows `FORTH SELF-TEST: FAIL` instead of the logo and the
 machine halts, so a missing logo is itself the failure signal. (The
 emulator also prints its own file/editor traces — `FIS*`/`ED:` lines — to
@@ -143,7 +143,7 @@ entry ($0800):  sei / cld / SP = $FF
            →  TESTBOOT?      CI build (-D TESTBOOT=1) only — the
            │                 production build (-D TESTBOOT=0) skips
            │                 straight to the video startup:
-           │                 SELF_TEST — 54 tests, results on the
+           │                 SELF_TEST — 55 tests, results on the
            │                 debug port; on PASS DP/LAST and
            │                 FIRST_TASK/CUR_TASK are reset to boot
            │                 state so the REPL starts clean; on FAIL:
@@ -154,7 +154,7 @@ entry ($0800):  sei / cld / SP = $FF
                        bytecode table), then the banner:
                        "NEO6502 FORTH ..." / "N BYTES FREE -- TYPE
                        WORDS" (N = $8000 - HERE; the TESTBOOT build
-                       prefixes "54/54 TESTS OK -- ")
+                       prefixes "55/55 TESTS OK -- ")
                        → main_loop (PROMPT / READ_LINE / EXEC_LINE)
 ```
 
@@ -225,7 +225,7 @@ code-field address (CFA) points at its body, and bodies are threaded code.
 | `$0500`–`$05FF` | text input buffer (TIB) |
 | `$0600`–`$06FF` | file-I/O + editor scratch (save header `HDRBUF`, editor state); `$0640`– free (the old `WRDBUF` is gone — `WORDS` streams, and the test list is built at `$A000` through a 16-bit pointer) |
 | `$0800`– | code, then the static dictionary; `DICT_END` just past the last header |
-| `$0800`+DP↑ | runtime dictionary (`HERE`/`ALLOT`, `VARIABLE`, colon bodies, task TCBs) — grows up to `$8000` (22,647 B of room) |
+| `$0800`+DP↑ | runtime dictionary (`HERE`/`ALLOT`, `VARIABLE`, colon bodies, task TCBs) — grows up to `$8000` (20,579 B of room) |
 | `$8000`– | editor text store (grows up; keep clear of the dictionary) |
 | `$A000` | `WBSDAT` — WORDS_BUILD self-test list (~800 B, test build only) |
 | `$BFF0`↓ | data stack (`DATASTK`, grows down) |
@@ -334,6 +334,11 @@ the handshake, the store operations and `ED_RUN` (T48) directly.
   any failure (open/size/read/nest) reports `?F`. INCLUDE cannot nest (the
   walker and the TIB do not stack) and shares the TIB with the caller, so
   words left after `INCLUDE` on the same console line are dropped.
+- `FILES` opens a two-pane file browser over the storage directory:
+  file listing on the left, a text preview of the selected file on
+  the right. UP/DOWN (or K/J) move, PGUP/PGDN scroll the preview,
+  ENTER includes the selected file, L loads it, Q quits. Built on
+  kernel group 3 directory enumeration (3,17/3,18/3,19).
 - Console input via `KEY?` (kernel group 2 fn 1, `KBDGetKey`: ASCII code or
   `0` when the queue is empty) polled by the cooperative `KEY`/`READ_LINE`
   colon definitions; output via `WriteCharacter`; `MS?` reads the kernel
@@ -347,7 +352,7 @@ the handshake, the store operations and `ED_RUN` (T48) directly.
 
 ## Self-test
 
-The 54 tests run at boot **only in the CI build** (`test.sh`,
+The 55 tests run at boot **only in the CI build** (`test.sh`,
 `-D TESTBOOT=1`); the production build (`run.sh`/`make_hw.sh`,
 `-D TESTBOOT=0`) skips them and boots straight to the REPL. In the test
 build they run headlessly and report on the debug port
@@ -416,7 +421,10 @@ the next line's overwrite), and in compile mode stores the string at
 stack unchanged (TOS, DSP and the NOS cell checked) on a multi-item,
 empty, single-item, `-32768` and 12-deep stack, and when compiled
 (`: SHOW .S ;`). T54 pins `CONST`: `4660 CONST T54C` defines `T54C`,
-`FIND` locates it, and executing it pushes 4660 (`$1234`).
+`FIND` locates it, and executing it pushes 4660 (`$1234`). T55 pins the
+`FILES` browser's headless half: `FB_SCAN` enumerates the storage
+directory via kernel 3,17/3,18/3,19 into the entry table, and
+`FB_LOADPV` reads the selected file into the preview buffer.
 
 Hard-won lessons are encoded in the test suite itself:
 
