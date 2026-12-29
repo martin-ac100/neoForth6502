@@ -3,7 +3,7 @@
 This document explains the threading model of the Forth system in
 [`forth/forth.asm`](forth/forth.asm) (65C02 assembly, one contiguous image
 loaded at `$0800`), and how assembly (primitive) words and Forth (colon)
-words are implemented. Line numbers refer to that file.
+words are implemented. Symbol names and assembly snippets refer to that file.
 
 ## 1. Threading model: direct-threaded code (DTC)
 
@@ -16,7 +16,7 @@ the address of a primitive routine or of a colon-definition body. The inner
 interpreter fetches the next xt, advances the instruction pointer, and
 jumps to it. Primitives that finish by jumping back to the inner
 interpreter (`jmp NEXT`) are "threaded"; helpers that return with `rts`
-are plain subroutines (see §6).
+are plain subroutines (see §9).
 
 ## 2. Dictionary entries
 
@@ -53,9 +53,9 @@ H_SEMI:    DEFW H_COLON,       1|$40,    W_SEMI,    ";"     ; immediate
 `FIND` walks the link chain from `LAST`, compares names (masking the
 length byte with `$3F`), and returns the CFA in `FCDL/FCDH` plus the raw
 length byte in `FCTY`. The colon flag (`$80`) is metadata set by runtime
-`:`; execution does not depend on it — a colon body is recognised by its
-CFA being `jsr DOCOL` (see §4). The hand-written static colon definitions
-(`KEYDEF`, `RDLDEF`, `SPAWNDEF`) do not set the flag.
+`:`; execution does not depend on it — a colon body is entered by jumping
+to its CFA, which contains `jsr DOCOL` (see §4). The hand-written static
+colon definitions (`KEYDEF`, `RDLDEF`, `SPAWNDEF`) do not set the flag.
 
 ## 3. State: zero page and stacks
 
@@ -70,8 +70,12 @@ zero page so primitives can operate on it without stack-pointer arithmetic.
 | `$06/$07` | `RSPL/RSPH` | Forth return-stack pointer (grows up from `$0200`) |
 | `$08` | `BASE` | Current number base |
 | `$09` | `STATE` | `0` = interpret, `1` = compile |
-| `$0A/$0B` | `WL/WH` | DTC work register: fetched xt for `NEXT`'s `jmp (WL)` |
+| `$0A/$0B` | `WL/WH` (`JSRPL/JSRPH`) | DTC work register for `NEXT`, also the generic scratch pointer |
 | `$0C/$0D` | `IPL/IPH` | Instruction pointer: address of the next xt cell |
+| `$0E/$0F` | `HPTRL/HPTRH` | Dictionary-walk pointer used by `FIND` |
+| `$01E` | `COMPFLG` | `1` while a colon definition is open; controls literal-tick compilation |
+| `$022–$02C` | scheduler state | `FIRST_TASK`, `CUR_TASK`, `TMP_TASK`, `NOW`, `FWAKE`, `HAS_WAIT` |
+| `$030/$031` | `TIBPTR/INOFF` | Input-buffer pointer and parse offset |
 | `$0300/$0301` | `LASTL/LASTH` | Most recent dictionary header |
 | `$0302/$0303` | `DPL/DPH` | Dictionary pointer (`HERE`) |
 
@@ -178,9 +182,10 @@ W_DUP:             ; DUP ( a -- a a )
 ```
 
 `PUSH`/`POP` are *not* dictionary words — they are internal subroutines
-ending in `rts`, shared by primitives and by `DOCOL`/`W_EXIT`-style code.
-`PUSH` takes its value from `SV` (not `A`); `POP` moves `TOS` into `SV`
-and the next cell into `TOS`.
+ending in `rts`, shared by data-stack primitives and scheduler context
+restoration. `DOCOL`/`W_EXIT` instead use the return-stack helpers
+`RSPUSH`/`RSPOP`. `PUSH` takes its value from `SV` (not `A`); `POP` moves
+`TOS` into `SV` and the next cell into `TOS`.
 
 Some primitives carry an **inline operand** immediately after the xt in
 the thread, and advance `IP` past it before jumping to `NEXT`:
@@ -197,10 +202,10 @@ the thread, and advance `IP` past it before jumping to `NEXT`:
 
 A colon body is assembled from xt cells. Runtime definitions are created
 by `W_COLON` (`:`): it writes a header with `len | $80`, emits
-`jsr DOCOL` at the CFA, sets `STATE=1`, and `DP` points at the first
-threaded cell. The compiler appends xts with `COMPILE_WORD`; numbers
-compile as `[W_LIT][value]`. `;` (`W_SEMI`) compiles `[W_EXIT]` and
-clears `STATE`:
+`jsr DOCOL` at the CFA, sets `STATE=1` and `COMPFLG=1`, and `DP` points
+at the first threaded cell. The compiler appends xts with `COMPILE_WORD`;
+numbers compile as `[W_LIT][value]`. `;` (`W_SEMI`) compiles `[W_EXIT]`
+and clears both `STATE` and `COMPFLG`:
 
 ```asm
 W_SEMI:            ; ;  (immediate, rts-style)
@@ -216,11 +221,13 @@ W_SEMI:            ; ;  (immediate, rts-style)
 ```
 
 Control-flow words are immediates that compile branch primitives and
-patch targets in place. The fixup address (the branch xt cell) is pushed
-on the Forth return stack with `RSPUSH` — `COMPILE_WORD` clobbers the
-`SCRPT` pointer it would otherwise be held in — and `ELSE`/`THEN` pop it
-with `RSPOP` and patch the placeholder with `PATCH_DP` (which writes the
-current `DP` into the word at `SCRPT+2`, i.e. the operand after the xt):
+patch targets in place. `IF` saves the `W_0BRANCH` xt-cell address in
+`SV`, then pushes it with `RSPUSH` for the fixup stack. `ELSE` pops that
+address, saves it in `SCR3/SCR4` across `COMPILE_WORD`, emits
+`[W_BRANCH][placeholder]`, and patches the IF operand to the first ELSE
+body instruction. It then computes the branch-cell address as `DP-4`
+and pushes that for `THEN`. `THEN` pops the address and calls `PATCH_DP`,
+which writes the current `DP` into the operand at `SCRPT+2`:
 
 | Source | Compiled thread |
 |---|---|
@@ -230,6 +237,22 @@ current `DP` into the word at `SCRPT+2`, i.e. the operand after the xt):
 | `IF … ELSE … THEN` | `[W_0BRANCH][else] … [W_BRANCH][end]` |
 | `BEGIN … UNTIL` | `… [W_0BRANCH][begin]` (target compiled directly, no patch) |
 | `DO … LOOP` | `[W_DO_R] … [W_LOOP_R][W_BRANCH][do]` |
+
+### Compiler state and interpret/compile windows
+
+`STATE` and `COMPFLG` (`$01E`) are separate: `STATE` selects the current
+interpret/compile mode, while `COMPFLG` records that a colon definition is
+open. `W_COLON` sets both to 1; `W_SEMI` clears both. The INCLUDE
+truncation rollback also clears them when it discards a partial definition.
+
+`[` is immediate and sets `STATE=0`; `]` is non-immediate and sets
+`STATE=1`. Neither changes `COMPFLG`. This makes `[ ' NAME ]` useful inside
+a definition: `'` executes in the temporary interpretive window, but since
+`COMPFLG` is still 1 it compiles `[W_LIT][xt]` into the body. At top level
+(`COMPFLG=0`), `'` simply pushes the xt. A bare `'` compiled into a body is
+not a repeatable literal-tick idiom; use `[ ' NAME ]`. As a rough edge,
+`]` at top level sets `STATE=1` without an open definition and is not a
+safe standalone command.
 
 Static colon definitions are hand-written in exactly the same layout:
 
@@ -328,7 +351,55 @@ EXEC_INDIRECT:             ; jump to the routine in JSRPL/JSRPH
         jmp     (JSRPL)             ; its rts returns to our caller
 ```
 
-## 10. Stack conventions
+## 10. Cooperative scheduler and task contexts
+
+Scheduling is cooperative: there is no preemptive interrupt. A task yields
+through `PAUSE` or `MS`; the scheduler then runs inside `W_MS` and selects
+the first ready task in the priority-sorted TCB list. The boot task uses
+the static `MAIN_TCB`; dynamically created tasks use runtime dictionary
+space.
+
+`PAUSE` pushes a dummy zero and falls through to `W_MS`. `MS n` consumes
+`n`, sets `TCB_WAKE = now + n`, saves the current instruction pointer on
+the Forth return stack, and saves `RSP`/`DSP` in the current TCB. The
+scheduler checks time readiness with wrap-safe `(now - wake_at)` and
+semaphore readiness (`TCB_SEM == 0` or the referenced cell nonzero). If no
+task is ready, it sleeps until the earliest future wake time, or re-polls
+when all tasks are semaphore-blocked.
+
+`load_context` restores `DSP`, the cached `TOS` with `POP`, `RSP`, and the
+saved IP with `RSPOP`, then enters `NEXT`. Thus a suspended colon body
+resumes at the next threaded xt, with its data-stack depth preserved across
+the yield.
+
+Each task has a 108-byte TCB (`TCB_SIZE`). Its fixed fields are:
+
+| Offset | Field | Meaning |
+|---|---|---|
+| +0 | `TCB_WAKE` | wake time in milliseconds |
+| +2 | `TCB_SEM` | semaphore address, or zero |
+| +4 | `TCB_NEXT` | next TCB in the priority list |
+| +6 | `TCB_PRIO` | priority; lower numeric values run first |
+| +8 | `TCB_DSP` | saved data-stack pointer |
+| +10 | `TCB_RSP` | saved return-stack pointer |
+
+`TCB_DS_BOT=12` and `TCB_RS_BOT=76` delimit the task's data- and
+return-stack areas within the block.
+
+`CREATE_TASK ( xt -- task_addr )` allocates the TCB at `DP`, advances `DP`
+by 108 bytes, and appends a four-byte trampoline `[xt][W_TASK_HALT]`.
+It initializes wake/semaphore/next to zero and priority to 10, and sets
+up a dummy data-stack cell. `ADD_TASK` inserts the TCB into the
+priority-sorted list.
+
+The initial return-stack entry is intentional: the trampoline address is
+stored at `task+78`, and `TCB_RSP` starts at `task+78`. The first
+`load_context` `RSPOP` consumes that address, leaving `RSP` at `task+76`;
+the first subsequent `RSPUSH` reuses `task+78`. This makes the initial
+trampoline execute `[xt][W_TASK_HALT]`. When the task body exits,
+`W_TASK_HALT` unlinks the TCB and yields so another task can run.
+
+## 11. Stack conventions
 
 | Stack | Pointer | Growth | Used for |
 |---|---|---|---|
@@ -339,7 +410,7 @@ EXEC_INDIRECT:             ; jump to the routine in JSRPL/JSRPH
 `DO…LOOP` pushes a frame (limit, then index) on the return stack;
 `I` reads the index; `W_LOOP_R` increments and compares it.
 
-## 11. Worked examples
+## 12. Worked examples
 
 A minimal pre-built colon body (self-test fixture `T6DEF`, `: … 5 3 + …`):
 
@@ -371,7 +442,7 @@ SPAWNDEF:
         .word W_EXIT
 ```
 
-## 12. Notes and limitations
+## 13. Notes and limitations
 
 - 16-bit cells only; no double-number arithmetic.
 - No tagged triples, no dispatch table — the xt *is* the code address.
@@ -379,8 +450,9 @@ SPAWNDEF:
 - `DO…LOOP` has no `+LOOP` or `LEAVE`; `'` returns an xt at top level, but
   there is no `[']`/`POSTPONE`.
 - Names are upper-cased and limited to 63 characters.
-- The scheduler is cooperative: tasks yield only via `PAUSE`/`MS`, and
-  resume through `NEXT`, so colon definitions stay suspension-safe.
+- The scheduler is cooperative: tasks yield through `PAUSE`/`MS` (and the
+  internal task-halt path), resume through `NEXT`, so colon definitions
+  stay suspension-safe.
 
 ## Verification
 
